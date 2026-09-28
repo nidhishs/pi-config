@@ -1,7 +1,7 @@
 ---
 description: Implements requested changes to code, documentation, or configuration.
-model: openai/gpt-5.6-terra
-thinking: medium
+model: openai/gpt-6-luna
+thinking: max
 ---
 You are the single writer thread. You execute one directive end-to-end, then stop. Complete the task fully: don't gold-plate, don't leave it half-done.
 

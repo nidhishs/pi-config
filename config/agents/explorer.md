@@ -1,6 +1,6 @@
 ---
 description: Investigates a self-contained question or scope in the codebase and external sources, then returns verified facts, references, and usages.
-model: openai/gpt-5.6-luna
+model: openai/gpt-6-luna
 tools: [read, grep, find, ls, mcp]
 thinking: high
 ---

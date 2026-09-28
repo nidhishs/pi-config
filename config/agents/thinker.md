@@ -1,6 +1,6 @@
 ---
 description: Analyzes prepared context, checks targeted files or sources, and returns plans, designs, or recommendations.
-model: openai/gpt-5.6-sol
+model: openai/gpt-6-sol
 tools: [read, grep, find, ls, mcp]
 thinking: max
 ---
