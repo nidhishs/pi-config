@@ -6,7 +6,7 @@ import {
   highlightCode, type AgentToolResult, type ExtensionContext, type MessageRenderer, type Theme,
 } from "@earendil-works/pi-coding-agent";
 import { expandHint } from "pi-shared-utils/tool-results";
-import { liveSubagents, type Subagents } from "./runtime.ts";
+import type { Dispatches } from "./runtime.ts";
 import { emptyUsage, type DispatchResult, type SubagentResult, type SubagentUsage } from "./types.ts";
 
 type Status = "running" | "failed" | "completed";
@@ -22,7 +22,7 @@ function formatStatusIcon(theme: Theme, status: Status, frame = 0): string {
 }
 
 const BLINK_TICKS = 24; // dot blink period in 80ms ticks: text for half, dim for half (~2s cycle)
-// only in-flight dispatches ever render (settled rows evict same tick), so the dot always blinks
+// only in-flight dispatches ever render (settled ones leave the map), so the dot always blinks
 const formatParentDot = (theme: Theme, frame: number) =>
   theme.fg(frame % BLINK_TICKS >= BLINK_TICKS / 2 ? "dim" : "text", "●");
 
@@ -67,7 +67,8 @@ export function renderDispatchCall(args: { task?: unknown }, theme: Theme) {
 export function renderDispatchResult(
   result: AgentToolResult<DispatchResult>, options: { expanded?: boolean }, theme: Theme,
 ) {
-  const { dispatchId, code } = result.details!;
+  const { dispatchId, code, error } = result.details!;
+  if (error) return new Text(error, 0, 0);
   if (options.expanded) {
     const lines = highlightCode(code.trim(), "javascript");
     const gutter = String(lines.length).length;
@@ -99,7 +100,7 @@ export const renderDispatchCompletion: MessageRenderer<DispatchResult> = (messag
   );
   const title = theme.fg("toolTitle", theme.bold("dispatch")) + " " + theme.fg("muted", d.task);
   const hint = !expanded && text ? expandHint(theme) : "";
-  const summary = theme.fg("muted", "⎿  ") + formatStatusIcon(theme, sum.status) + " " + parts + hint;
+  const summary = theme.fg("muted", "⎿  ") + formatStatusIcon(theme, d.error ? "failed" : sum.status) + " " + parts + hint;
   const box = new Box(1, 1, (t) => theme.bg("customMessageBg", t));
   box.addChild(new Text(expanded && text ? `${title}\n${summary}\n\n${text}` : `${title}\n${summary}`, 0, 0));
   return box;
@@ -110,37 +111,16 @@ export const renderDispatchCompletion: MessageRenderer<DispatchResult> = (messag
 const WIDGET_KEY = "dispatch";
 const MAX_DETAIL_ROWS = 3;
 
-interface DispatchRecord { task: string; startedAt: number; finishedAt?: number; }
-
-// a row survives until its body has delivered AND its subagents settle.
+// renders the in-flight dispatches; a dispatch leaves the map once its script and children have settled
 export class DispatchWidget {
-  private dispatches = new Map<string, DispatchRecord>();
   private frame = 0; // spinner frame, advanced each tick
   private ui?: ExtensionContext["ui"];
   private tui?: TUI;
 
-  constructor(private subagents: Subagents) {}
+  constructor(private dispatches: Dispatches) {}
 
-  // register an in-flight dispatch; mounts the panel on first call
-  track(ui: ExtensionContext["ui"], id: string, task: string, startedAt: number) {
-    this.dispatches.set(id, { task, startedAt });
-    this.mount(ui);
-  }
-
-  // mark a dispatch's body done; tick() evicts the row once its subagents also settle
-  finish(id: string, finishedAt: number) {
-    const rec = this.dispatches.get(id);
-    if (rec) rec.finishedAt = finishedAt;
-    this.tick();
-  }
-
-  // unmount and reset; idempotent, used for both shutdown and idle self-teardown
-  dispose() {
-    this.ui?.setWidget(WIDGET_KEY, undefined);
-    this.ui = this.tui = undefined;
-  }
-
-  private mount(ui: ExtensionContext["ui"]) {
+  // mounts the panel if needed; it unmounts itself once no dispatch is in flight
+  mount(ui: ExtensionContext["ui"]) {
     if (this.ui) return;
     this.ui = ui;
     ui.setWidget(WIDGET_KEY, (tui, theme) => {
@@ -154,20 +134,26 @@ export class DispatchWidget {
     });
   }
 
+  // unmount and reset; idempotent, used for both shutdown and idle self-teardown
+  dispose() {
+    this.ui?.setWidget(WIDGET_KEY, undefined);
+    this.ui = this.tui = undefined;
+  }
+
   private renderRows(theme: Theme, width: number): string[] {
     const rows: string[] = [];
     // a newline in a row makes the terminal print 2 lines while pi counts 1 -> scrollback leak
     const row = (marker: string, ...segs: Array<any>) => rows.push(truncateToWidth(
       (marker + " " + formatStatusLine(theme, ...segs)).replace(/[\r\n]/g, " "), width
     ));
-    for (const [id, d] of this.dispatches) {
-      const subagents = liveSubagents(this.subagents, id);
+    for (const d of this.dispatches.values()) {
+      const { subagents } = d;
       const usageText = formatUsage(summarizeSubagents(subagents).usage);
       row(
         formatParentDot(theme, this.frame),
         theme.fg("text", d.task),
-        theme.fg("accent", id.slice(0, 8)),
-        theme.fg("muted", formatElapsed(d.startedAt, d.finishedAt)),
+        theme.fg("accent", d.dispatchId.slice(0, 8)),
+        theme.fg("muted", formatElapsed(d.startedAt)), // only in-flight dispatches render
         usageText && theme.fg("muted", usageText)
       );
       const visible = subagents.length > MAX_DETAIL_ROWS ? subagents.slice(1-MAX_DETAIL_ROWS) : subagents;
@@ -193,12 +179,6 @@ export class DispatchWidget {
 
   private tick() {
     this.frame++;
-    for (const [id, d] of this.dispatches) {
-      if (d.finishedAt === undefined) continue; // body still running
-      if (liveSubagents(this.subagents, id).some(r => statusOf(r) === "running")) continue; // a subagent outlives the body
-      this.dispatches.delete(id); // settled: evict the row + its subagent records
-      for (const [sid, r] of this.subagents) if (r.dispatchId === id) this.subagents.delete(sid);
-    }
     if (this.dispatches.size === 0) return this.dispose();
     this.tui?.requestRender();
   }

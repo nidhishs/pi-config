@@ -4,8 +4,8 @@
 
 ## What It Provides
 
-- A `dispatch` tool that runs model-authored JavaScript orchestration code.
-- A small `dp` API for spawning, joining, and cancelling subagents.
+- A `dispatch` tool that runs model-authored JavaScript orchestration code in a QuickJS sandbox ([`@earendil-works/pi-codemode`](https://www.npmjs.com/package/@earendil-works/pi-codemode)).
+- An async `dp` API for starting, joining, and cancelling subagents.
 - In-process child `AgentSession`s that inherit the current project context.
 - Per-subagent transcript files grouped by dispatch id.
 - TUI background execution with live progress and a completion message.
@@ -15,7 +15,7 @@
 
 ## Runtime Behavior
 
-In TUI mode, `dispatch` returns immediately with a dispatch id and transcript directory. The dispatch body continues in the background. When it finishes, Pi injects a completion message and can trigger the next turn.
+In TUI mode, `dispatch` returns with a dispatch id and transcript directory as soon as the first subagent starts. The dispatch body continues in the background. When it finishes, Pi injects a completion message and can trigger the next turn. Code that ends before starting a subagent (a syntax error, an unknown agent, or no `dp.run` call) returns its result inline instead.
 
 Outside TUI mode, `dispatch` blocks until the orchestration code finishes and returns the result inline.
 
@@ -26,74 +26,63 @@ Subagents cannot use `dispatch` themselves, which prevents recursive fan-out.
 The orchestration code receives a single `dp` object:
 
 ```ts
-dp.run(prompt: string, agent?: string): string
+dp.run(prompt: string, agent?: string): Promise<string>
+dp.join(id: string): Promise<{ id: string; output?: string; error?: string }>
+dp.cancel(id: string): Promise<void>
 ```
 
-Starts a subagent and returns its id immediately.
+Await every `dp` call:
 
-```ts
-dp.join(id: string): Promise<{
-  id: string;
-  output?: string;
-  error?: string;
-}>
-```
+- `run` starts a child and returns its ID without waiting for completion.
+- `join` waits for that child's result. Failed children resolve with `error`; repeated joins return the same result.
+- `cancel` requests cancellation of just that child, without stopping the script or its other children. It is a no-op for finished children; join afterwards to wait for cleanup.
 
-Waits for a subagent to finish.
-
-```ts
-dp.cancel(id: string): void
-```
-
-Cancels a running subagent.
-
-If the dispatch body exits with unjoined subagents, those orphaned subagents are aborted.
+Unknown agents or IDs reject the call. Subagents still running when the code exits are cancelled, and the dispatch waits for their cleanup. Without an explicit return, subagent outputs are concatenated in start order.
 
 ## Examples
 
 Fan out and converge:
 
 ```js
-const ids = ["inspect runtime", "inspect UI", "inspect prompts"]
-  .map((prompt) => dp.run(prompt));
-
+const ids = await Promise.all(
+  ["inspect runtime", "inspect UI", "inspect prompts"].map((prompt) => dp.run(prompt)),
+);
 const results = await Promise.all(ids.map((id) => dp.join(id)));
 if (results.some((r) => r.error)) return results;
 
-const final = await dp.join(
-  dp.run(`Explain how the runtime, UI, and prompts fit together:\n${JSON.stringify(results)}`)
-);
+const finalId = await dp.run(`Explain how the runtime, UI, and prompts fit together:\n${JSON.stringify(results)}`);
+const final = await dp.join(finalId);
 return final.error ?? final.output ?? "";
 ```
 
 Sequential handoff:
 
 ```js
-const first = dp.run("Find the relevant files for the bug");
+const first = await dp.run("Find the relevant files for the bug");
 const findings = await dp.join(first);
+if (findings.error) return findings.error;
 
-const second = dp.run(`Use these findings to propose a fix:\n${findings.output ?? ""}`);
-return (await dp.join(second)).output;
+const second = await dp.run(`Use these findings to propose a fix:\n${findings.output ?? ""}`);
+return await dp.join(second);
 ```
 
-Race several approaches and cancel the rest:
+Race several approaches, cancel the losers, then continue the pipeline:
 
 ```js
-const ids = [
-  dp.run("Try approach A"),
-  dp.run("Try approach B"),
-  dp.run("Try approach C"),
-];
-
+const ids = await Promise.all(["A", "B", "C"].map((approach) => dp.run(`Try approach ${approach}`)));
+let winner;
 try {
-  return await Promise.any(ids.map(async (id) => {
+  winner = await Promise.any(ids.map(async (id) => {
     const result = await dp.join(id);
     if (result.error) throw new Error(result.error);
-    return result.output ?? "";
+    return result;
   }));
 } finally {
-  for (const id of ids) dp.cancel(id);
+  await Promise.all(ids.filter((id) => id !== winner?.id).map((id) => dp.cancel(id)));
 }
+
+const next = await dp.run(`Continue using the winning findings:\n${winner.output ?? ""}`);
+return await dp.join(next);
 ```
 
 ## Named Subagents
@@ -147,8 +136,8 @@ Cancel all active dispatches:
 /dispatch:cancel
 ```
 
-Cancel one dispatch by id:
+Cancel one dispatch or one subagent by id (a prefix is enough); a cancelled subagent's `dp.join` resolves with `error`:
 
 ```text
-/dispatch:cancel <dispatchId>
+/dispatch:cancel <dispatchId | subagentId>
 ```

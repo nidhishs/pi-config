@@ -1,6 +1,5 @@
 // in-process subagent runner; shares the project's tools/extensions/skills (dispatch excluded)
 
-import { dirname } from "node:path";
 import {
   createAgentSession,
   createCodemodeExtension,
@@ -14,7 +13,7 @@ import {
   type InlineExtension,
 } from "@earendil-works/pi-coding-agent";
 import { formatToolResultText } from "pi-shared-utils/tool-results";
-import { emptyUsage, type SubagentLaunch, type SubagentUpdate } from "./types.ts";
+import { emptyUsage, type SubagentLaunch, type SubagentOutcome, type SubagentUpdate } from "./types.ts";
 
 const AGENT_ROOT = getAgentDir();
 const ACTIVITY_PREVIEW_CHARS = 80;
@@ -32,14 +31,8 @@ interface SpawnRequest extends SubagentLaunch {
   prompt: string;
   cwd: string;
   sessionPath: string; // on-disk transcript destination
-  signal?: AbortSignal;
+  signal: AbortSignal; // a string reason becomes the child's error
   onUpdate: (u: SubagentUpdate) => void;
-}
-
-export interface SpawnHandle {
-  sessionPath: string;
-  abort: (reason?: string) => void;
-  finished: Promise<{ output?: string; error?: string }>;
 }
 
 function trackUsage(session: AgentSession, onUpdate: SpawnRequest["onUpdate"]): void {
@@ -70,16 +63,13 @@ async function buildSession(req: SpawnRequest): Promise<AgentSession> {
   });
   await loader.reload(); // custom loader isn't auto-reloaded.
 
-  const sm = SessionManager.create(req.cwd, dirname(req.sessionPath));
-  sm.setSessionFile(req.sessionPath);
-
   const { session } = await createAgentSession({
     cwd: req.cwd, agentDir: AGENT_ROOT,
     model: req.model, thinkingLevel: req.thinkingLevel,
     tools: req.tools,
     excludeTools: ["dispatch"], // anti-recursion
     resourceLoader: loader,
-    sessionManager: sm,
+    sessionManager: SessionManager.open(req.sessionPath, undefined, req.cwd), // creates the file if missing
   });
   return session;
 }
@@ -92,47 +82,31 @@ async function shutdownSession(session: AgentSession): Promise<void> {
   }
 }
 
-export function spawnSubagent(req: SpawnRequest): SpawnHandle {
+export async function spawnSubagent(req: SpawnRequest): Promise<SubagentOutcome> {
+  const { signal } = req;
+  const cancelled = () => ({ error: formatToolResultText(typeof signal.reason === "string" ? signal.reason : "Cancelled.", "error") });
   let session: AgentSession | undefined;
   let extensionsBound = false;
-  // Preserve the first cancellation reason, including aborts before session creation.
-  let abortReason: string | undefined = req.signal?.aborted ? "Cancelled." : undefined;
-  const abort = (reason = "Cancelled.") => {
-    if (abortReason !== undefined) return;
-    abortReason = reason;
-    session?.abort();
-  };
-  const onSignalAbort = () => abort();
-  req.signal?.addEventListener("abort", onSignalAbort, { once: true });
+  const onAbort = () => session?.abort(); // aborts during setup are caught by the check below
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    session = await buildSession(req);
+    await session.bindExtensions({ mode: "print" });
+    extensionsBound = true;
+    if (signal.aborted) return cancelled();
 
-  async function run(): Promise<{ output?: string; error?: string }> {
-    try {
-      session = await buildSession(req);
-      await session.bindExtensions({ mode: "print" });
-      extensionsBound = true;
-      if (abortReason !== undefined) return { error: formatToolResultText(abortReason, "error") };
+    trackUsage(session, req.onUpdate);
+    await session.prompt(req.prompt);
 
-      trackUsage(session, req.onUpdate);
-      await session.prompt(req.prompt);
-
-      if (abortReason !== undefined) return { error: formatToolResultText(abortReason, "error") };
-      const text = session.getLastAssistantText();
-      return { output: text || undefined };
-    } catch (err) {
-      return { error: formatToolResultText(abortReason ?? err, "error") };
-    } finally {
-      const currentSession = session;
-      session = undefined;
-      try {
-        if (currentSession) {
-          if (extensionsBound) await shutdownSession(currentSession);
-          else currentSession.dispose();
-        }
-      } finally {
-        req.signal?.removeEventListener("abort", onSignalAbort);
-      }
+    if (signal.aborted) return cancelled();
+    return { output: session.getLastAssistantText() || undefined };
+  } catch (err) {
+    return signal.aborted ? cancelled() : { error: formatToolResultText(err, "error") };
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    if (session) {
+      if (extensionsBound) await shutdownSession(session);
+      else session.dispose();
     }
   }
-
-  return { sessionPath: req.sessionPath, abort, finished: run() };
 }

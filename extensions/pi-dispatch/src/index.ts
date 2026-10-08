@@ -1,15 +1,14 @@
-// wires the dispatch tool + /dispatch command: prompt loading, spawn binding, interactive-vs-blocking delivery
+// wires the dispatch tool + /dispatch:cancel: prompt loading, interactive-vs-blocking delivery
 
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
 import { Type } from "typebox";
-import { AGENT_LIST, resolveSubagent } from "./agents.ts";
+import { AGENT_LIST } from "./agents.ts";
 import { createPromptLoader } from "pi-shared-utils/prompting";
-import { spawnSubagent } from "./spawn.ts";
-import { dispatchDir, listSubagents, runDispatchCode, type DispatchCtx, type Subagents } from "./runtime.ts";
+import { formatToolResultText } from "pi-shared-utils/tool-results";
+import { dispatchDir, runDispatchCode, snapshot, type Dispatches } from "./runtime.ts";
 import { DispatchWidget, renderDispatchCall, renderDispatchCompletion, renderDispatchResult } from "./ui.ts";
-import type { DispatchResult } from "./types.ts";
+import type { Dispatch, DispatchResult } from "./types.ts";
 
 const prompts = createPromptLoader(import.meta.url);
 const promptVars = { agents: AGENT_LIST };
@@ -21,62 +20,58 @@ const TASK_PARAM = prompts.render("tool-param-task-description", promptVars);
 const CODE_PARAM = prompts.render("tool-param-code-description", promptVars);
 
 const DISPATCH_RESULT = "dispatch_result"; // customType for the background completion message
-
-function makeSpawn(ctx: ExtensionContext, dispatchId: string, signal: AbortSignal | undefined): DispatchCtx["spawn"] {
-  return (prompt, agent, runId, onUpdate) =>
-    spawnSubagent({
-      ...resolveSubagent(agent, ctx), // sync throw BEFORE any async work -- keep first
-      prompt, cwd: ctx.cwd,
-      sessionPath: join(dispatchDir(dispatchId), `${agent ?? "agent"}-${runId.slice(0, 8)}.jsonl`),
-      signal, onUpdate,
-    });
-}
+const USER_CANCEL = "Cancelled by the user via /dispatch:cancel.";
 
 export default function (pi: ExtensionAPI) {
-  const subagents: Subagents = new Map();
-  const widget = new DispatchWidget(subagents);
+  const dispatches: Dispatches = new Map();
+  const widget = new DispatchWidget(dispatches);
 
   pi.registerMessageRenderer(DISPATCH_RESULT, renderDispatchCompletion);
   pi.on("session_shutdown", () => {
     widget.dispose();
-    for (const r of subagents.values()) if (!r.finishedAt) r.abort();
+    for (const d of dispatches.values()) d.controller.abort();
   });
 
-  // interactive: background the body, deliver via steer message; non-interactive: block and return inline
+  // interactive: background once a child starts, deliver via steer message; non-interactive: block and return inline
   async function dispatch(
     ctx: ExtensionContext, task: string, code: string, signal: AbortSignal | undefined,
   ): Promise<AgentToolResult<DispatchResult>> {
     const dispatchId = randomUUID();
     const id = dispatchId.slice(0, 8);
-    const transcriptDir = dispatchDir(dispatchId);
-    const startedAt = Date.now();
     const interactive = ctx.mode === "tui";
+    const d: Dispatch = { dispatchId, task, code, startedAt: Date.now(), subagents: [], controller: new AbortController() };
+    // the turn's abort signal applies until the dispatch goes to the background
+    const onTurnAbort = () => d.controller.abort();
+    signal?.addEventListener("abort", onTurnAbort, { once: true });
+    if (signal?.aborted) onTurnAbort();
+    dispatches.set(dispatchId, d);
 
-    // interactive subagents outlive the turn, so they ignore its abort signal; blocking ones honor it
-    const dctx: DispatchCtx = { dispatchId, subagents, spawn: makeSpawn(ctx, dispatchId, interactive ? undefined : signal) };
-    // Keep raw child output out of persisted metadata; transcripts remain available separately.
-    const details = (finishedAt?: number): DispatchResult => ({
-      dispatchId, task, code, startedAt, finishedAt,
-      subagents: listSubagents(subagents, dispatchId).map(({ output: _output, ...rest }) => rest),
-    });
-    const result = (text: string, finishedAt?: number): AgentToolResult<DispatchResult> =>
-      ({ content: [{ type: "text" as const, text }], details: details(finishedAt) });
+    let childStarted!: () => void;
+    const firstChild = new Promise<void>((resolve) => { childStarted = resolve; });
+    const done = runDispatchCode(d, ctx, childStarted)
+      .catch((err) => { d.error = formatToolResultText(err, "error"); return d.error; })
+      .finally(() => {
+        signal?.removeEventListener("abort", onTurnAbort);
+        d.finishedAt = Date.now();
+        dispatches.delete(dispatchId);
+      });
+
+    const result = (text: string): AgentToolResult<DispatchResult> =>
+      ({ content: [{ type: "text" as const, text }], details: snapshot(d), isError: !!d.error });
     const dispatchResult = (content: string) => prompts.render("event-dispatch-result", { id, content });
 
-    if (!interactive) return result(dispatchResult(await runDispatchCode(code, dctx)), Date.now());
+    if (!interactive) return result(dispatchResult(await done));
+    // anything that ends before a child starts (syntax error, unknown agent, no dp.run) returns inline
+    const early = await Promise.race([done, firstChild]);
+    if (typeof early === "string") return result(dispatchResult(early));
 
-    widget.track(ctx.ui, dispatchId, task, startedAt);
-    // fire-and-forget: runDispatchCode returns error text rather than rejecting
-    void runDispatchCode(code, dctx).then((text) => {
-      const finishedAt = Date.now();
-      const snapshot = details(finishedAt); // capture before widget.finish() evicts subagents from the shared Map
-      widget.finish(dispatchId, finishedAt);
-      pi.sendMessage(
-        { customType: DISPATCH_RESULT, content: dispatchResult(text), display: true, details: snapshot },
-        { deliverAs: "steer", triggerTurn: true },
-      );
-    }).catch(() => {/* dispatch outlived the runtime (reload/shutdown): sendMessage throws, nothing to deliver to */});
-    return result(prompts.render("event-dispatch-started", { id, task, transcriptDir }));
+    signal?.removeEventListener("abort", onTurnAbort); // background dispatches outlive the turn
+    widget.mount(ctx.ui);
+    void done.then((text) => pi.sendMessage(
+      { customType: DISPATCH_RESULT, content: dispatchResult(text), display: true, details: snapshot(d) },
+      { deliverAs: "steer", triggerTurn: true },
+    )).catch(() => {/* dispatch outlived the runtime (reload/shutdown): sendMessage throws, nothing to deliver to */});
+    return result(prompts.render("event-dispatch-started", { id, task, transcriptDir: dispatchDir(dispatchId) }));
   }
 
   pi.registerTool({
@@ -99,12 +94,13 @@ export default function (pi: ExtensionAPI) {
     description: "Cancel specific background dispatches or subagents (/dispatch:cancel [id]).",
     handler: async (args: string, ctx) => {
       const target = args.trim();
-      const victims = [...subagents.values()].filter(
-        (r) => !r.finishedAt && (!target || r.dispatchId.startsWith(target) || r.id.startsWith(target)),
-      );
-      for (const r of victims) r.abort("Cancelled by the user via /dispatch:cancel.");
-      const level = target && victims.length === 0 ? "warning" : "info";
-      ctx.ui.notify(`dispatch: cancelled ${victims.length} running subagent(s)`, level);
+      let cancelled = 0;
+      for (const d of dispatches.values()) {
+        if (!target || d.dispatchId.startsWith(target)) { d.controller.abort(USER_CANCEL); cancelled++; continue; }
+        for (const s of d.subagents)
+          if (!s.finishedAt && s.id.startsWith(target)) { s.controller.abort(USER_CANCEL); cancelled++; }
+      }
+      ctx.ui.notify(`dispatch: cancelled ${cancelled} dispatch(es)/subagent(s)`, target && !cancelled ? "warning" : "info");
     },
   });
 }

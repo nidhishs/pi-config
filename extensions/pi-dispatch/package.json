@@ -16,6 +16,7 @@
     "typebox": "*"
   },
   "dependencies": {
+    "@earendil-works/pi-codemode": "^1.1.0",
     "pi-shared-utils": "file:../pi-shared-utils"
   },
   "devDependencies": {
