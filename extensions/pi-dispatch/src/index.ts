@@ -85,6 +85,7 @@ export default function (pi: ExtensionAPI) {
     description: TOOL_DESCRIPTION,
     promptSnippet: PROMPT_SNIPPET,
     promptGuidelines: PROMPT_GUIDELINES,
+    exposure: "model-only", // orchestrates children; codemode scripts must not start dispatches
     parameters: Type.Object({
       task: Type.String({ description: TASK_PARAM }),
       code: Type.String({ description: CODE_PARAM }),

@@ -3,17 +3,29 @@
 import { dirname } from "node:path";
 import {
   createAgentSession,
+  createCodemodeExtension,
+  createMcpExtension,
+  createToolSearchExtension,
   DefaultResourceLoader,
   getAgentDir,
   SessionManager,
   type AgentSession,
   type AgentSessionEvent,
+  type InlineExtension,
 } from "@earendil-works/pi-coding-agent";
 import { formatToolResultText } from "pi-shared-utils/tool-results";
 import { emptyUsage, type SubagentLaunch, type SubagentUpdate } from "./types.ts";
 
 const AGENT_ROOT = getAgentDir();
 const ACTIVITY_PREVIEW_CHARS = 80;
+
+// SDK sessions don't load Pi's built-in extensions; mirror the CLI so children get MCP via codemode.
+// `builtin: true` keeps `-builtin:<name>` in settings authoritative, as it is for the parent.
+const BUILTIN_EXTENSIONS: InlineExtension[] = [
+  { name: "codemode", factory: createCodemodeExtension(), replaceable: true, builtin: true },
+  { name: "tool-search", factory: createToolSearchExtension(), replaceable: true, builtin: true },
+  { name: "mcp", factory: createMcpExtension(), replaceable: true, builtin: true },
+];
 
 // one spawn: what to run + the task + where + session plumbing
 interface SpawnRequest extends SubagentLaunch {
@@ -53,6 +65,8 @@ async function buildSession(req: SpawnRequest): Promise<AgentSession> {
   const loader = new DefaultResourceLoader({
     cwd: req.cwd, agentDir: AGENT_ROOT,
     appendSystemPrompt: req.systemPrompt ? [req.systemPrompt] : [],
+    // `tools: []` disables every tool, MCP included -- skip connecting servers nobody can call.
+    extensionFactories: req.tools?.length === 0 ? [] : BUILTIN_EXTENSIONS,
   });
   await loader.reload(); // custom loader isn't auto-reloaded.
 

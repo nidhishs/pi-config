@@ -3,7 +3,6 @@ import {
   keyHint,
   truncateHead,
   truncateTail,
-  type AgentToolResult,
   type Theme,
 } from "@earendil-works/pi-coding-agent";
 
@@ -24,16 +23,6 @@ export function formatToolResultText(
   return `${result.content}\n\n[${warning}${fullOutput}]`;
 }
 
-export async function runTextToolResult(
-  fn: () => unknown | Promise<unknown>,
-): Promise<AgentToolResult<undefined>> {
-  try {
-    return createTextToolResult(formatToolResultText(await fn(), "success"));
-  } catch (error) {
-    return createTextToolResult(formatToolResultText(error, "error"));
-  }
-}
-
 export function formatToolResultValue(value: unknown): string {
   if (typeof value === "string") return value;
   try { return JSON.stringify(value, null, 2) ?? ""; }
@@ -43,14 +32,4 @@ export function formatToolResultValue(value: unknown): string {
 function formatErrorValue(value: unknown): string {
   const text = value instanceof Error ? `${value.name}: ${value.message}` : String(value);
   return /^(?:Error|\w+Error):\s/.test(text) ? text : `Error: ${text}`;
-}
-
-function createTextToolResult<TDetails = undefined>(
-  text: string,
-  details?: TDetails,
-): AgentToolResult<TDetails> {
-  return {
-    content: [{ type: "text", text }],
-    details: details as TDetails,
-  };
 }

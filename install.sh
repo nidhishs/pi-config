@@ -10,7 +10,6 @@ AGENT_DIR="${PI_AGENT_DIR:-$HOME/.pi/agent}"
 # Extra config an extension needs, as "<repo-src> <agent-target>".
 config_for() {
   case "$1" in
-    extensions/pi-mcp)      echo "config/.mcp.json .mcp.json" ;;
     extensions/pi-dispatch) echo "config/agents dispatch/agents" ;;
   esac
 }
@@ -58,6 +57,12 @@ printf 'Link bundled APPEND_SYSTEM.md? [Y/n]: '
 read -r append_reply
 case "${append_reply:-y}" in [nN]*) with_append_system=0 ;; esac
 
+# MCP servers are read by Pi's built-in MCP support, independent of package selection.
+with_mcp=1
+printf 'Link bundled mcp.json? [Y/n]: '
+read -r mcp_reply
+case "${mcp_reply:-y}" in [nN]*) with_mcp=0 ;; esac
+
 # Extensions ship default config, but a user may prefer their own, so ask before linking it.
 with_config=1
 for item in "${chosen[@]}"; do
@@ -71,6 +76,7 @@ done
 # Reruns are authoritative: forget every link we might have made, then relink the pick.
 mkdir -p "$AGENT_DIR/extensions" "$AGENT_DIR/skills"
 unlink "$AGENT_DIR/APPEND_SYSTEM.md"
+unlink "$AGENT_DIR/mcp.json"
 for item in "${items[@]}"; do
   read -r _ target <<< "$(config_for "$item")"
   unlink "$AGENT_DIR/$item"
@@ -94,4 +100,9 @@ done
 # Link global APPEND_SYSTEM prompt.
 if [ "$with_append_system" = 1 ]; then
   link "$REPO/config/APPEND_SYSTEM.md" "$AGENT_DIR/APPEND_SYSTEM.md"
+fi
+
+# Link global MCP servers.
+if [ "$with_mcp" = 1 ]; then
+  link "$REPO/config/mcp.json" "$AGENT_DIR/mcp.json"
 fi

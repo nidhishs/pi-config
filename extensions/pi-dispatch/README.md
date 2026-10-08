@@ -124,7 +124,7 @@ Supported frontmatter fields:
 
 - `description`: shown to the parent model in the available agent list.
 - `model`: optional `provider/model-id`; omitted agents inherit the parent model.
-- `tools`: optional tool allowlist; omitted agents inherit all tools except `dispatch`.
+- `tools`: optional tool allowlist; omitted agents inherit all tools except `dispatch`. Children load Pi's built-in `codemode`, `tool_search`, and MCP extensions (unless `tools: []`), so list `codemode` to let an agent reach MCP servers; an entry like `mcp__keenable__*` limits it to one server.
 - `thinking`: one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
 
 The Markdown body is appended to the child agent's system prompt.

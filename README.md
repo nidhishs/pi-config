@@ -17,7 +17,8 @@ Extensions live under `extensions/`. Each extension is an independently installa
 Current extensions:
 
 - `extensions/pi-dispatch`: adds the `dispatch` tool for delegating tasks to subagents.
-- `extensions/pi-mcp`: connects Pi to MCP servers lazily (`describe` -> `call`).
+
+MCP servers use Pi's built-in MCP support: `install.sh` links `config/mcp.json` to `~/.pi/agent/mcp.json`. Manage them with `/mcp` or `pi mcp list|login`.
 
 ## Shared Utilities
 
