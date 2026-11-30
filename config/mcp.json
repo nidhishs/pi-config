@@ -8,6 +8,9 @@
     "notion": {
       "url": "https://mcp.notion.com/mcp",
       "description": "Search, read, and manage content in Notion."
+    },
+    "slack": {
+      "url": "https://mcp.slack.com/mcp"
     }
   }
 }
