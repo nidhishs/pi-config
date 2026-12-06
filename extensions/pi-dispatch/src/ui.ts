@@ -1,185 +1,125 @@
-// renders dispatch tool calls/results and the live in-tui progress widget
+// TUI view: renders dispatch tool calls/results, background completion cards, and the live widget.
 
-import { basename } from "node:path";
+import type { Usage } from "@earendil-works/pi-ai";
 import { Box, Text, truncateToWidth, type TUI } from "@earendil-works/pi-tui";
-import {
-  highlightCode, type AgentToolResult, type ExtensionContext, type MessageRenderer, type Theme,
-} from "@earendil-works/pi-coding-agent";
+import type { AgentToolResult, ExtensionContext, MessageRenderer, Theme } from "@earendil-works/pi-coding-agent";
 import { expandHint } from "pi-shared-utils/tool-results";
-import type { Dispatches } from "./runtime.ts";
-import { emptyUsage, type DispatchResult, type SubagentResult, type SubagentUsage } from "./types.ts";
-
-type Status = "running" | "failed" | "completed";
-
-// status is derived, never stored: no finishedAt = running, error = failed, else completed
-const statusOf = (r: SubagentResult): Status => !r.finishedAt ? "running" : r.error ? "failed" : "completed";
+import type { Run, RunSummary } from "./runner.ts";
 
 const SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
-function formatStatusIcon(theme: Theme, status: Status, frame = 0): string {
-  return status === "failed" ? theme.fg("error", "✗")
-    : status === "running" ? theme.fg("accent", SPINNER[frame % SPINNER.length])
-    : theme.fg("success", "✓");
-}
+const WIDGET_KEY = "dispatch";
+const MAX_VISIBLE_RUNS = 6;
 
-const BLINK_TICKS = 24; // dot blink period in 80ms ticks: text for half, dim for half (~2s cycle)
-// only in-flight dispatches ever render (settled ones leave the map), so the dot always blinks
-const formatParentDot = (theme: Theme, frame: number) =>
-  theme.fg(frame % BLINK_TICKS >= BLINK_TICKS / 2 ? "dim" : "text", "●");
+const statusOf = (r: RunSummary) => !r.finishedAt ? "running" : r.error ? "failed" : "completed";
 
 function formatElapsed(startMs: number, endMs?: number): string {
-  const total = Math.max(0, Math.round(((endMs ?? Date.now()) - startMs) / 1000));
-  if (total < 60) return `${total}s`;
-  if (total < 3600) return `${Math.floor(total / 60)}m${total % 60}s`;
-  return `${Math.floor(total / 3600)}h${Math.floor((total % 3600) / 60)}m`;
+  const s = Math.max(0, Math.round(((endMs ?? Date.now()) - startMs) / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m${s % 60}s`;
+  return `${Math.floor(s / 3600)}h${Math.floor((s % 3600) / 60)}m`;
 }
 
-function formatUsage({ inputTokens, outputTokens, cost }: SubagentUsage): string {
+function formatUsage(u: Usage): string {
   const tk = (n: number) => n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
-  const parts: string[] = [];
-  if (inputTokens) parts.push(`↑${tk(inputTokens)}`);
-  if (outputTokens) parts.push(`↓${tk(outputTokens)}`);
-  if (cost >= 0.01) parts.push(`$${cost.toFixed(2)}`);
-  return parts.join(" ");
+  const input = u.input + u.cacheRead + u.cacheWrite;
+  return [input && `↑${tk(input)}`, u.output && `↓${tk(u.output)}`, u.cost.total >= 0.01 && `$${u.cost.total.toFixed(2)}`]
+    .filter(Boolean).join(" ");
 }
 
-const formatStatusLine = (theme: Theme, ...segments: Array<string | false | null | undefined>): string =>
-  segments.filter(Boolean).join(theme.fg("muted", " • "));
+const joinLine = (theme: Theme, ...parts: Array<string | false | null | undefined>) =>
+  parts.filter(Boolean).join(theme.fg("muted", " • "));
 
-// aggregate = highest-precedence status across children (a failed child must not be forgotten while another still runs)
-const PRECEDENCE: Status[] = ["running", "failed", "completed"]; // most important first; lower index wins
-function summarizeSubagents(subagents: SubagentResult[]) {
-  const usage = emptyUsage();
-  const counts: Record<Status, number> = { running: 0, failed: 0, completed: 0 };
-  for (const r of subagents) {
-    usage.inputTokens += r.usage.inputTokens;
-    usage.outputTokens += r.usage.outputTokens;
-    usage.cost += r.usage.cost;
-    counts[statusOf(r)]++;
+function formatSummary(d: RunSummary, expanded: boolean, hasText: boolean, theme: Theme): string {
+  const status = statusOf(d);
+  const hint = !expanded && hasText ? expandHint(theme) : "";
+  if (status === "running") {
+    return theme.fg("muted", "⎿  ") + joinLine(theme, theme.fg("accent", d.id), theme.fg("muted", "running in background")) + hint;
   }
-  const status = PRECEDENCE.find((status) => counts[status]) ?? "completed";
-  return { status, usage, counts };
+  const icon = status === "failed" ? theme.fg("error", "✗") : theme.fg("success", "✓");
+  const usage = formatUsage(d.usage);
+  const err = !expanded && d.error ? truncateToWidth(d.error.split("\n", 1)[0], 80) : undefined;
+  return theme.fg("muted", "⎿  ") + icon + " " + joinLine(theme,
+    theme.fg("accent", d.id),
+    theme.fg("muted", d.agent),
+    theme.fg("syntaxNumber", formatElapsed(d.startedAt, d.finishedAt)),
+    usage && theme.fg("muted", usage),
+    err && theme.fg("error", err),
+  ) + hint;
 }
 
-export function renderDispatchCall(args: { task?: unknown }, theme: Theme) {
-  return new Text(theme.fg("toolTitle", theme.bold("dispatch ")) + theme.fg("muted", String(args.task ?? "").trim()), 0, 0);
+export function renderDispatchCall(args: { task?: unknown; agent?: unknown }, theme: Theme) {
+  const agent = typeof args.agent === "string" && args.agent.trim() ? args.agent.trim() : undefined;
+  const task = String(args.task ?? "").trim();
+  const meta = joinLine(theme, agent && theme.fg("accent", agent), task && theme.fg("muted", task));
+  return new Text(theme.fg("toolTitle", theme.bold("dispatch")) + (meta ? ` ${meta}` : ""), 0, 0);
 }
 
-export function renderDispatchResult(
-  result: AgentToolResult<DispatchResult>, options: { expanded?: boolean }, theme: Theme,
-) {
-  const { dispatchId, code, error } = result.details!;
-  if (error) return new Text(error, 0, 0);
-  if (options.expanded) {
-    const lines = highlightCode(code.trim(), "javascript");
-    const gutter = String(lines.length).length;
-    const body = lines.map((line, i) =>
-      theme.fg("dim", String(i + 1).padStart(gutter)) + "  " + line).join("\n");
-    return new Text(body, 0, 0);
-  }
-  const loc = code.trim().split("\n").length;
-  return new Text(
-    theme.fg("muted", "⎿  ") + theme.fg("accent", dispatchId.slice(0, 8)) +
-    theme.fg("muted", ": ") + theme.fg("syntaxNumber", `~${loc} loc`) +
-    expandHint(theme),
-    0, 0,
-  );
+export function renderDispatchResult(result: AgentToolResult<RunSummary>, options: { expanded?: boolean }, theme: Theme) {
+  const text = result.content.filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
+  const d = result.details;
+  if (!d) return new Text(text, 0, 0);
+  const summary = formatSummary(d, Boolean(options.expanded), Boolean(text), theme);
+  return new Text(options.expanded && text ? `${summary}\n\n${text}` : summary, 0, 0);
 }
 
-// completion card for a background dispatch (customType "dispatch_result"); collapsed by default
-export const renderDispatchCompletion: MessageRenderer<DispatchResult> = (message, { expanded }, theme) => {
+export const renderDispatchCompletion: MessageRenderer<RunSummary> = (message, { expanded }, theme) => {
   const text = typeof message.content === "string" ? message.content : "";
   const d = message.details;
   if (!d) return new Text(text, 0, 0);
-  const sum = summarizeSubagents(d.subagents);
-  const n = d.subagents.length;
-  const usage = formatUsage(sum.usage);
-  const parts = formatStatusLine(theme,
-    n ? theme.fg("accent", `${n} ${n === 1 ? "run" : "runs"}`) : null,
-    theme.fg("syntaxNumber", formatElapsed(d.startedAt, d.finishedAt)),
-    usage && theme.fg("muted", usage),
-  );
   const title = theme.fg("toolTitle", theme.bold("dispatch")) + " " + theme.fg("muted", d.task);
-  const hint = !expanded && text ? expandHint(theme) : "";
-  const summary = theme.fg("muted", "⎿  ") + formatStatusIcon(theme, d.error ? "failed" : sum.status) + " " + parts + hint;
+  const summary = formatSummary(d, expanded, Boolean(text), theme);
   const box = new Box(1, 1, (t) => theme.bg("customMessageBg", t));
   box.addChild(new Text(expanded && text ? `${title}\n${summary}\n\n${text}` : `${title}\n${summary}`, 0, 0));
   return box;
 };
 
-// ---- live widget ----
-
-const WIDGET_KEY = "dispatch";
-const MAX_DETAIL_ROWS = 3;
-
-// renders the in-flight dispatches; a dispatch leaves the map once its script and children have settled
 export class DispatchWidget {
-  private frame = 0; // spinner frame, advanced each tick
+  private frame = 0;
   private ui?: ExtensionContext["ui"];
   private tui?: TUI;
+  private runs: Map<string, Run>;
 
-  constructor(private dispatches: Dispatches) {}
+  constructor(runs: Map<string, Run>) {
+    this.runs = runs;
+  }
 
-  // mounts the panel if needed; it unmounts itself once no dispatch is in flight
   mount(ui: ExtensionContext["ui"]) {
     if (this.ui) return;
     this.ui = ui;
     ui.setWidget(WIDGET_KEY, (tui, theme) => {
       this.tui = tui;
-      const timer = setInterval(() => this.tick(), 80).unref();
-      return {
-        render: (width: number) => this.renderRows(theme, width),
-        invalidate: () => {},
-        dispose: () => clearInterval(timer),
-      };
+      const timer = setInterval(() => {
+        this.frame++;
+        if (this.runs.size === 0) return this.dispose();
+        this.tui?.requestRender();
+      }, 80).unref();
+      return { render: (w: number) => this.renderRows(theme, w), invalidate: () => {}, dispose: () => clearInterval(timer) };
     });
   }
 
-  // unmount and reset; idempotent, used for both shutdown and idle self-teardown
   dispose() {
     this.ui?.setWidget(WIDGET_KEY, undefined);
     this.ui = this.tui = undefined;
   }
 
+  // a newline in a row makes the terminal print 2 lines while pi counts 1 -> scrollback leak
   private renderRows(theme: Theme, width: number): string[] {
+    const all = [...this.runs.values()];
+    const visible = all.length > MAX_VISIBLE_RUNS ? all.slice(1 - MAX_VISIBLE_RUNS) : all;
     const rows: string[] = [];
-    // a newline in a row makes the terminal print 2 lines while pi counts 1 -> scrollback leak
-    const row = (marker: string, ...segs: Array<any>) => rows.push(truncateToWidth(
-      (marker + " " + formatStatusLine(theme, ...segs)).replace(/[\r\n]/g, " "), width
-    ));
-    for (const d of this.dispatches.values()) {
-      const { subagents } = d;
-      const usageText = formatUsage(summarizeSubagents(subagents).usage);
-      row(
-        formatParentDot(theme, this.frame),
-        theme.fg("text", d.task),
-        theme.fg("accent", d.dispatchId.slice(0, 8)),
-        theme.fg("muted", formatElapsed(d.startedAt)), // only in-flight dispatches render
-        usageText && theme.fg("muted", usageText)
+    if (all.length > MAX_VISIBLE_RUNS) {
+      rows.push(truncateToWidth(`${theme.fg("muted", "⋮")} ${theme.fg("muted", `(${all.length - visible.length} more running)`)}`, width));
+    }
+    const spin = theme.fg("accent", SPINNER[this.frame % SPINNER.length]);
+    for (const r of visible) {
+      const usage = formatUsage(r.usage);
+      const line = spin + " " + joinLine(theme,
+        theme.fg("accent", r.id), theme.fg("muted", formatElapsed(r.startedAt)),
+        theme.fg("muted", r.agent), theme.fg("text", r.task),
+        usage && theme.fg("muted", usage), r.activity && theme.fg("dim", r.activity),
       );
-      const visible = subagents.length > MAX_DETAIL_ROWS ? subagents.slice(1-MAX_DETAIL_ROWS) : subagents;
-      if (subagents.length > MAX_DETAIL_ROWS) {
-        const { counts } = summarizeSubagents(subagents.slice(0, -visible.length));
-        const summary = PRECEDENCE.filter((status) => counts[status]).map((status) => `${counts[status]} ${status}`).join(", ");
-        row(theme.fg("muted", "  ⋮"), theme.fg("muted", `(omitted: ${summary})`));
-      }
-      for (const r of visible) {
-        const st = statusOf(r);
-        const agent = basename(r.sessionPath, `-${r.id.slice(0, 8)}.jsonl`); // sessionPath's basename is "<agent>-<id8>.jsonl"
-        row(
-          "  " + formatStatusIcon(theme, st, this.frame),
-          theme.fg("accent", r.id.slice(0, 8)),
-          theme.fg("muted", formatElapsed(r.startedAt, r.finishedAt)),
-          theme.fg("muted", agent),
-          st === "running" && r.activity && theme.fg("muted", r.activity)
-        );
-      }
+      rows.push(truncateToWidth(line.replace(/[\r\n]/g, " "), width));
     }
     return rows;
-  }
-
-  private tick() {
-    this.frame++;
-    if (this.dispatches.size === 0) return this.dispose();
-    this.tui?.requestRender();
   }
 }
