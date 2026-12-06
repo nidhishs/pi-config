@@ -1,49 +1,56 @@
-// loads subagent defs from disk and resolves a name to launch coordinates
+// Role catalog: loads ~/.pi/agent/dispatch/agents/*.md and resolves launch specs.
 
+import { getAgentDir, parseFrontmatter, type CreateAgentSessionOptions, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { getAgentDir, parseFrontmatter, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { THINKING_LEVELS, type SubagentDef, type SubagentLaunch } from "./types.ts";
 
+const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 const AGENTS_DIR = join(getAgentDir(), "dispatch", "agents");
-const AGENT_DEFS = loadSubagentDefs();
 
-// "name (description)" list the parent model sees, interpolated into the tool prompts
-export const AGENT_LIST = Object.entries(AGENT_DEFS).map(([name, a]) => `${name} (${a.description})`).join(", ") || "none";
-
-// parse + validate one file; parseFrontmatter guarantees nothing about field shapes
-function parseSubagentDef(name: string, raw: string): SubagentDef {
-  const { frontmatter, body } = parseFrontmatter<Partial<SubagentDef>>(raw);
-  if (frontmatter.thinking !== undefined && !THINKING_LEVELS.includes(frontmatter.thinking))
-    throw new Error(`thinking must be one of ${THINKING_LEVELS.join("/")}, got "${frontmatter.thinking}"`);
-  if (frontmatter.tools !== undefined && !Array.isArray(frontmatter.tools))
-    throw new Error("tools must be a YAML list");
-  return {
-    description: frontmatter.description ?? name,
-    model: frontmatter.model,
-    tools: frontmatter.tools,
-    thinking: frontmatter.thinking,
-    systemPrompt: body.trim(),
-  };
+interface AgentDef {
+  description: string;
+  model?: string;
+  tools?: string[];
+  thinking?: (typeof THINKING_LEVELS)[number];
+  systemPrompt: string;
 }
 
-// agents are optional; skip unreadable or malformed files
-function loadSubagentDefs(): Record<string, SubagentDef> {
-  const defs: Record<string, SubagentDef> = {};
+export interface AgentSpec {
+  model: NonNullable<CreateAgentSessionOptions["model"]>;
+  thinkingLevel?: CreateAgentSessionOptions["thinkingLevel"];
+  tools?: CreateAgentSessionOptions["tools"];
+  systemPrompt?: string;
+}
+
+function loadAgentDefs(): Record<string, AgentDef> {
+  const defs: Record<string, AgentDef> = {};
   let files: string[] = [];
   try { files = readdirSync(AGENTS_DIR); } catch { /* agents are optional */ }
 
   for (const file of files.filter((f) => f.endsWith(".md"))) {
     const name = file.slice(0, -".md".length);
     try {
-      defs[name] = parseSubagentDef(name, readFileSync(join(AGENTS_DIR, file), "utf8"));
-    } catch { /* skip invalid agent */ }
+      const { frontmatter: fm, body } = parseFrontmatter<Partial<AgentDef>>(readFileSync(join(AGENTS_DIR, file), "utf8"));
+      if (fm.thinking !== undefined && !THINKING_LEVELS.includes(fm.thinking)) continue;
+      if (fm.tools !== undefined && !Array.isArray(fm.tools)) continue;
+      defs[name] = {
+        description: fm.description ?? name,
+        model: fm.model,
+        tools: fm.tools,
+        thinking: fm.thinking,
+        systemPrompt: body.trim(),
+      };
+    } catch { /* skip unreadable agent */ }
   }
   return defs;
 }
 
-export function resolveSubagent(name: string | undefined, ctx: ExtensionContext): SubagentLaunch {
-  const def = name === undefined ? undefined : AGENT_DEFS[name]; // no def = inherit parent model, no role
+const AGENT_DEFS = loadAgentDefs();
+export const AGENT_NAMES = Object.keys(AGENT_DEFS);
+export const AGENT_LIST = Object.entries(AGENT_DEFS).map(([name, a]) => `${name} (${a.description})`).join(", ") || "none";
+
+export function resolveAgent(name: string | undefined, ctx: ExtensionContext): AgentSpec {
+  const def = name === undefined ? undefined : AGENT_DEFS[name];
   if (name !== undefined && !def) throw new Error(`unknown agent "${name}"; available: ${AGENT_LIST}`);
   const model = def?.model
     ? ctx.modelRegistry.getAvailable().find((m) => `${m.provider}/${m.id}` === def.model)

@@ -1,89 +1,63 @@
 # Pi Dispatch
 
-`pi-dispatch` adds a `dispatch` tool to Pi for delegating self-contained work to child agents. It is useful when work can be parallelized, isolated, or would otherwise flood the parent agent's context.
+`pi-dispatch` adds a `dispatch` tool to Pi for delegating self-contained work to isolated child agents. Independent tasks can run in the background (`background: true`) while you keep working; multi-step workflows compose foreground inside Pi's built-in `codemode` tool.
 
 ## What It Provides
 
-- A `dispatch` tool that runs model-authored JavaScript orchestration code in a QuickJS sandbox ([`@earendil-works/pi-codemode`](https://www.npmjs.com/package/@earendil-works/pi-codemode)).
-- An async `dp` API for starting, joining, and cancelling subagents.
+- A single `dispatch` tool (`exposure: "direct"`) callable directly and from Pi's built-in `codemode` scripts.
+- Background execution in the TUI (`background: true`) with a live progress widget and automatic steer-message delivery on completion.
+- Foreground execution (`background: false`, default) returning structured output and rolling child token/cost usage into Pi's session totals.
 - In-process child `AgentSession`s that inherit the current project context.
-- Per-subagent transcript files grouped by dispatch id.
-- TUI background execution with live progress and a completion message.
-- Blocking execution outside the TUI.
-- Optional named subagent roles loaded from disk.
-- `/dispatch:cancel` for cancelling active dispatches.
+- Per-session transcript and plain-text result files under `~/.pi/agent/dispatch/sessions/<session>/`.
+- Optional named subagent roles loaded from disk (exposed as a typed enum).
+- `/dispatch:steer` and `/dispatch:cancel` for steering and cancelling active runs (`d1`, `d2`, …).
 
-## Runtime Behavior
-
-In TUI mode, `dispatch` returns with a dispatch id and transcript directory as soon as the first subagent starts. The dispatch body continues in the background. When it finishes, Pi injects a completion message and can trigger the next turn. Code that ends before starting a subagent (a syntax error, an unknown agent, or no `dp.run` call) returns its result inline instead.
-
-Outside TUI mode, `dispatch` blocks until the orchestration code finishes and returns the result inline.
-
-Subagents cannot use `dispatch` themselves, which prevents recursive fan-out.
-
-## `dp` API
-
-The orchestration code receives a single `dp` object:
+## Tool Parameters & Output
 
 ```ts
-dp.run(prompt: string, agent?: string): Promise<string>
-dp.join(id: string): Promise<{ id: string; output?: string; error?: string }>
-dp.cancel(id: string): Promise<void>
+dispatch({
+  task: string,          // 3-6 word label shown in UI and logs
+  prompt: string,        // self-contained instructions for the child
+  agent?: string,        // optional named agent enum; omit to inherit parent
+  background?: boolean,  // TUI only: detach and deliver result when done (default: false)
+})
 ```
 
-Await every `dp` call:
+When called from `codemode`, `await tools.dispatch(...)` resolves to structured output (including on child failures, so `Promise.all` across parallel runs does not abort siblings):
 
-- `run` starts a child and returns its ID without waiting for completion.
-- `join` waits for that child's result. Failed children resolve with `error`; repeated joins return the same result.
-- `cancel` requests cancellation of just that child, without stopping the script or its other children. It is a no-op for finished children; join afterwards to wait for cleanup.
-
-Unknown agents or IDs reject the call. Subagents still running when the code exits are cancelled, and the dispatch waits for their cleanup. Without an explicit return, subagent outputs are concatenated in start order.
-
-## Examples
-
-Fan out and converge:
-
-```js
-const ids = await Promise.all(
-  ["inspect runtime", "inspect UI", "inspect prompts"].map((prompt) => dp.run(prompt)),
-);
-const results = await Promise.all(ids.map((id) => dp.join(id)));
-if (results.some((r) => r.error)) return results;
-
-const finalId = await dp.run(`Explain how the runtime, UI, and prompts fit together:\n${JSON.stringify(results)}`);
-const final = await dp.join(finalId);
-return final.error ?? final.output ?? "";
-```
-
-Sequential handoff:
-
-```js
-const first = await dp.run("Find the relevant files for the bug");
-const findings = await dp.join(first);
-if (findings.error) return findings.error;
-
-const second = await dp.run(`Use these findings to propose a fix:\n${findings.output ?? ""}`);
-return await dp.join(second);
-```
-
-Race several approaches, cancel the losers, then continue the pipeline:
-
-```js
-const ids = await Promise.all(["A", "B", "C"].map((approach) => dp.run(`Try approach ${approach}`)));
-let winner;
-try {
-  winner = await Promise.any(ids.map(async (id) => {
-    const result = await dp.join(id);
-    if (result.error) throw new Error(result.error);
-    return result;
-  }));
-} finally {
-  await Promise.all(ids.filter((id) => id !== winner?.id).map((id) => dp.cancel(id)));
+```ts
+{
+  id: string,
+  status: "completed" | "failed" | "running",
+  output?: string,
+  error?: string,
+  sessionPath: string,
+  resultPath?: string,
 }
-
-const next = await dp.run(`Continue using the winning findings:\n${winner.output ?? ""}`);
-return await dp.join(next);
 ```
+
+Subagents cannot use `dispatch` themselves (`excludeTools: ["dispatch"]`), which prevents recursive fan-out.
+
+## Workflows via `codemode`
+
+Independent tasks call `dispatch` directly with `background: true` (parallel tool calls for `A | B`). For dependent workflows (`A -> B`, `A + B -> C`, branching, or mixing `read`/`bash`/MCP/`models` with subagents), compose `tools.dispatch` inside Pi's built-in `codemode` tool (`background` defaults to `false`):
+
+```js
+const [impl, tests] = await Promise.all([
+  tools.dispatch({ task: "inspect auth", agent: "explorer", prompt: "Inspect auth implementation. Return file:line findings." }),
+  tools.dispatch({ task: "inspect auth tests", agent: "explorer", prompt: "Inspect auth tests. Return file:line findings." }),
+]);
+if (impl.error || tests.error) return { impl, tests };
+
+const rec = await tools.dispatch({
+  task: "recommend auth fix",
+  agent: "oracle",
+  prompt: `Recommend a fix:\n\nImpl:\n${impl.output}\n\nTests:\n${tests.output}`,
+});
+return rec.error ?? rec.output ?? "";
+```
+
+Because foreground `codemode` workflows hold a QuickJS worker while awaiting subagents that may also call `codemode`, `pi-dispatch` defaults `PI_CODEMODE_MAX_WORKERS` to `8` when unset.
 
 ## Named Subagents
 
@@ -93,7 +67,7 @@ Named agents are optional. Define them as Markdown files under:
 ~/.pi/agent/dispatch/agents/*.md
 ```
 
-The filename without `.md` is the agent name passed to `dp.run(prompt, agent)`.
+The filename without `.md` is the agent name passed to `dispatch`.
 
 Example:
 
@@ -118,26 +92,27 @@ Supported frontmatter fields:
 
 The Markdown body is appended to the child agent's system prompt.
 
-## Transcripts
+## Transcripts & Results
 
-Each dispatch gets a session directory under Pi's agent dir:
+Each session writes transcripts and plain-text outputs under Pi's agent dir:
 
 ```text
-~/.pi/agent/dispatch/sessions/<dispatchId>/
+~/.pi/agent/dispatch/sessions/<session>/<id>-<agent>.jsonl
+~/.pi/agent/dispatch/sessions/<session>/<id>-<agent>.result.txt
 ```
 
-Each subagent writes a transcript file in this directory. A successful dispatch’s complete result is written to `result.txt` when possible. If a saved result is truncated for display, the notice includes the path to the complete file.
+A completed run's full output is written as plain text to `.result.txt`; if display output is truncated, the notice links directly to it.
 
-## Cancellation
+## Steering & Cancellation
 
-Cancel all active dispatches:
+Steer a running subagent mid-flight (`id` can be omitted when only one run is active):
 
 ```text
-/dispatch:cancel
+/dispatch:steer [id] <message>
 ```
 
-Cancel one dispatch or one subagent by id (a prefix is enough); a cancelled subagent's `dp.join` resolves with `error`:
+Cancel all active runs, or one by id (`d1`, `d2`, …):
 
 ```text
-/dispatch:cancel <dispatchId | subagentId>
+/dispatch:cancel [id]
 ```
