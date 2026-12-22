@@ -11,10 +11,7 @@ const XML_ESCAPE: Record<string, string> = {
 
 type PromptVars = Record<string, string>;
 
-// render a prompt template file at an explicit path/URL.
-export function renderPromptFile(file: string | URL, vars: PromptVars = {}): string {
-  const template = readFileSync(file, "utf8").trim();
-
+function interpolate(template: string, vars: PromptVars = {}): string {
   return template.replace(INTERPOLATION, (_match, mode: string | undefined, key: string) => {
     if (!Object.hasOwn(vars, key)) {
       throw new Error(`Missing prompt variable: ${key}`);
@@ -29,6 +26,24 @@ export function renderPromptFile(file: string | URL, vars: PromptVars = {}): str
         throw new Error(`Unknown prompt interpolation mode: ${mode}`);
     }
   });
+}
+
+function extractSection(text: string, section: string): string {
+  for (const block of text.split(/^##[ \t]+/m).slice(1)) {
+    const nl = block.indexOf("\n");
+    const heading = (nl === -1 ? block : block.slice(0, nl)).trim();
+    if (heading === section) return (nl === -1 ? "" : block.slice(nl + 1)).trim();
+  }
+  throw new Error(`Missing prompt section: ${section}`);
+}
+
+// render a prompt template file (or its #section heading when file is a URL with a hash).
+export function renderPromptFile(file: string | URL, vars: PromptVars = {}): string {
+  const raw = readFileSync(file, "utf8").trim();
+  const template = file instanceof URL && file.hash
+    ? extractSection(raw, decodeURIComponent(file.hash.slice(1)))
+    : raw;
+  return interpolate(template, vars);
 }
 
 interface PromptLoaderOptions {
@@ -50,7 +65,14 @@ export function createPromptLoader(
 ): PromptLoader {
   const dir = options.dir ?? "prompts";
   const ext = options.ext ?? "md";
-  const resolve = (name: string): URL => new URL(`./${dir}/${name}.${ext}`, baseImportMetaUrl);
+  const resolve = (name: string): URL => {
+    const hash = name.indexOf("#");
+    const file = hash === -1 ? name : name.slice(0, hash);
+    const section = hash === -1 ? undefined : name.slice(hash + 1);
+    if (section === "") throw new Error("Missing prompt section");
+    const suffix = section === undefined ? "" : `#${encodeURIComponent(section)}`;
+    return new URL(`./${dir}/${file}.${ext}${suffix}`, baseImportMetaUrl);
+  };
   const render = (name: string, vars?: PromptVars): string => renderPromptFile(resolve(name), vars);
   const renderList = (name: string, vars?: PromptVars): string[] => render(name, vars)
     .split(/^[-*+][ \t]+/m)

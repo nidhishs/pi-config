@@ -1,171 +1,247 @@
-// Pi adapter: wires dispatch tool, foreground/background delivery, .result.txt, and slash commands.
-
-import { StringEnum } from "@earendil-works/pi-ai";
-import { getAgentDir, type AgentToolResult, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { Type } from "typebox";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type, type Static } from "typebox";
 import { createPromptLoader } from "pi-shared-utils/prompting";
 import { formatToolResultText } from "pi-shared-utils/tool-results";
-import { AGENT_LIST, AGENT_NAMES } from "./agents.ts";
-import { snapshot, startRun, type Run, type RunOutcome, type RunSummary } from "./runner.ts";
-import { DispatchWidget, renderDispatchCall, renderDispatchCompletion, renderDispatchResult } from "./ui.ts";
+import { AGENT_LIST, AGENT_NAMES, resolveAgent, type AgentSpec } from "./agents.ts";
+import { createRun, execute, steer, type Run } from "./runner.ts";
+import { dispatchWidget, renderDispatchCall, renderDispatchCompletion, renderDispatchResult } from "./ui.ts";
 
 const prompts = createPromptLoader(import.meta.url);
-const PROMPT_GUIDELINES = prompts.renderList("tool-prompt-guidelines", { agents: AGENT_LIST });
-const SESSIONS_ROOT = join(getAgentDir(), "dispatch", "sessions");
 const DISPATCH_RESULT = "dispatch_result";
-const USER_CANCEL = "Cancelled by the user via /dispatch:cancel.";
 
-const agentSchema = AGENT_NAMES.length > 0
-  ? StringEnum(AGENT_NAMES, { description: "Optional named agent. Omit to inherit the parent model and tools." })
-  : Type.String({ description: "Optional named agent (none configured). Omit to inherit the parent model and tools." });
+const parameters = Type.Object({
+  task: Type.String({ description: prompts.render("tool#task") }),
+  prompt: Type.String({ description: prompts.render("tool#prompt") }),
+  agent: Type.Optional(Type.String({
+    description: prompts.render("tool#agent"),
+    ...(AGENT_NAMES.length ? { enum: AGENT_NAMES } : {}),
+  })),
+});
 
-async function persistOutcome(out: RunOutcome, sessionPath: string): Promise<{ text: string; resultPath?: string }> {
-  if (out.error) return { text: out.error };
-  const raw = out.output ?? "";
-  const resultPath = sessionPath.replace(/\.jsonl$/, ".result.txt");
+const tool = {
+  name: "dispatch",
+  label: "dispatch",
+  description: prompts.render("tool#description"),
+  promptSnippet: prompts.render("tool#snippet"),
+  promptGuidelines: prompts.renderList("tool#guidelines", { agents: AGENT_LIST }),
+  exposure: "direct",
+  parameters,
+  outputSchema: Type.Object({
+    id: Type.String(),
+    status: Type.Enum(["completed", "failed", "running"], { type: "string" }),
+    output: Type.Optional(Type.String()),
+    error: Type.Optional(Type.String()),
+    sessionPath: Type.String(),
+    resultPath: Type.Optional(Type.String()),
+  }),
+  renderCall: renderDispatchCall,
+  renderResult: renderDispatchResult,
+} as const;
+
+type Session = { pi: ExtensionAPI; runs: Map<string, Run>; dir: string; nextId: number; closed: boolean };
+
+export default function (pi: ExtensionAPI) {
+  // A foreground codemode script holds a worker while its children may need workers too.
+  process.env.PI_CODEMODE_MAX_WORKERS ||= "8";
+  const dir = join(getAgentDir(), "dispatch", "sessions", randomUUID().slice(0, 8));
+  const runs = new Map<string, Run>();
+  const nestedCalls = new Set<string>();
+  const session = { pi, runs, dir, nextId: 1, closed: false };
+
+  pi.on("tool_execution_start", ({ toolName, toolCallId, parentToolCallId }) => {
+    if (toolName === "dispatch" && parentToolCallId) nestedCalls.add(toolCallId);
+  });
+  pi.on("tool_execution_end", ({ toolCallId }) => {
+    nestedCalls.delete(toolCallId);
+  });
+  pi.on("session_shutdown", (_, ctx) => {
+    session.closed = true;
+    nestedCalls.clear();
+    if (ctx.mode === "tui" && runs.size) ctx.ui.setWidget("dispatch", undefined);
+    for (const run of runs.values()) run.abort();
+  });
+  registerControls(pi, runs);
+  pi.registerMessageRenderer(DISPATCH_RESULT, renderDispatchCompletion);
+  pi.registerTool({
+    ...tool,
+    execute: (toolCallId, params, signal, _update, ctx) =>
+      dispatch(session, ctx, params, nestedCalls.delete(toolCallId), signal),
+  });
+}
+
+async function dispatch(
+  session: Session, ctx: ExtensionContext, params: Static<typeof parameters>, nested: boolean, signal?: AbortSignal,
+) {
+  const id = `d${session.nextId++}`;
+  const { task, agent = "agent" } = params;
+  const sessionPath = join(session.dir, `${id}-${agent}.jsonl`);
+  const background = ctx.mode === "tui" && !nested;
+  const info = { id, task, agent, sessionPath, startedAt: Date.now() };
+  const run = createRun(info, background && !signal?.aborted ? undefined : signal);
+
+  let spec: AgentSpec;
   try {
-    await mkdir(dirname(resultPath), { recursive: true });
-    await writeFile(resultPath, raw, "utf8");
-    return { text: formatToolResultText(raw, "success", resultPath), resultPath };
-  } catch {
-    return { text: formatToolResultText(raw, "success") };
+    run.signal.throwIfAborted();
+    spec = resolveAgent(params.agent, ctx);
+  } catch (error) {
+    return finish(run, { error: formatToolResultText(error, "error") });
+  }
+
+  const result = trackRun(session, ctx, run, params.prompt, spec);
+  if (!background) return result;
+  void deliverBackground(session, run, result).catch(error => {
+    if (!session.closed) ctx.ui.notify(`dispatch: ${id}: ${error}`, "error");
+  });
+  return started(info);
+}
+
+function started(info: Run["info"]) {
+  const { id, sessionPath, task } = info;
+  const text = prompts.render("event-dispatch-started", { id, task });
+  return {
+    content: [{ type: "text" as const, text }],
+    details: { ...info, status: "running" as const },
+    structuredContent: { id, sessionPath, status: "running" },
+  };
+}
+
+async function trackRun(session: Session, ctx: ExtensionContext, run: Run, prompt: string, spec: AgentSpec) {
+  const { runs } = session;
+  const { id } = run.info;
+  runs.set(id, run);
+  try {
+    if (ctx.mode === "tui" && runs.size === 1) ctx.ui.setWidget("dispatch", dispatchWidget(runs));
+    const answer = await execute(run, ctx.cwd, prompt, spec);
+    return finish(run, answer);
+  } catch (error) {
+    return finish(run, { error: formatToolResultText(error, "error") });
+  } finally {
+    runs.delete(id);
+    if (!session.closed && !runs.size && ctx.mode === "tui") ctx.ui.setWidget("dispatch", undefined);
   }
 }
 
-export default function (pi: ExtensionAPI) {
-  // Foreground codemode workflows hold a worker while awaiting subagents that also use codemode.
-  if (!process.env.PI_CODEMODE_MAX_WORKERS) process.env.PI_CODEMODE_MAX_WORKERS = "8";
+async function finish(run: Run, answer: { output?: string; error?: string }) {
+  const { output, error } = answer;
+  const { info, usage } = run;
+  const { id, sessionPath } = info;
+  const status = error ? "failed" : "completed";
+  const displayStatus = error && run.signal.aborted ? "cancelled" : status;
+  const finishedAt = Date.now();
+  const resultPath = output && await saveReport(sessionPath, output);
+  const report = [error, output && formatToolResultText(output, "success", resultPath)].filter(Boolean).join("\n\n");
+  const text = prompts.render("event-dispatch-result", { id, status: displayStatus, content: report });
+  const structuredContent: Static<typeof tool.outputSchema> = { id, sessionPath, status, ...answer };
+  if (resultPath) structuredContent.resultPath = resultPath;
 
-  const sessionDir = join(SESSIONS_ROOT, randomUUID().slice(0, 8));
-  const runs = new Map<string, Run>();
-  const widget = new DispatchWidget(runs);
-  let nextSeq = 1;
-  let disposed = false;
+  return {
+    content: [{ type: "text" as const, text }],
+    details: { ...info, status: displayStatus, usage, finishedAt } as const,
+    structuredContent,
+    isError: status === "failed",
+    usage: usage.totalTokens || usage.cost.total ? usage : undefined,
+  };
+}
 
-  pi.registerMessageRenderer(DISPATCH_RESULT, renderDispatchCompletion);
-  pi.on("session_shutdown", () => {
-    disposed = true;
-    widget.dispose();
-    for (const r of runs.values()) r.abort();
-  });
+async function deliverBackground(session: Session, run: Run, result: ReturnType<typeof trackRun>) {
+  const { content, details, usage } = await result;
+  if (session.closed) return;
 
-  async function dispatch(
-    params: { task: string; prompt: string; agent?: string; background?: boolean },
-    signal: AbortSignal | undefined,
-    ctx: ExtensionContext,
-  ): Promise<AgentToolResult<RunSummary>> {
-    const background = Boolean(params.background) && ctx.mode === "tui";
-    const id = `d${nextSeq}`;
-    const agent = params.agent ?? "agent";
-    const sessionPath = join(sessionDir, `${id}-${agent}.jsonl`);
-
-    const run = startRun({
-      id, task: params.task, prompt: params.prompt, agent: params.agent, sessionPath,
-      signal: background ? undefined : signal,
-      ctx,
-    });
-    nextSeq++;
-    runs.set(id, run);
-    if (ctx.mode === "tui") widget.mount(ctx.ui);
-
-    const settled = run.done.then((out) => { runs.delete(id); return out; });
-    const wrapResult = (content: string) => prompts.render("event-dispatch-result", { id, content });
-
-    if (background) {
-      void settled.then(async (out) => {
-        const { text } = await persistOutcome(out, sessionPath);
-        if (disposed) return;
-        pi.sendMessage(
-          { customType: DISPATCH_RESULT, content: wrapResult(text), display: true, details: snapshot(run) },
-          { deliverAs: "steer", triggerTurn: true },
-        );
-      }).catch(() => {});
-
-      return {
-        content: [{ type: "text", text: prompts.render("event-dispatch-started", { id, task: params.task, sessionPath }) }],
-        details: snapshot(run),
-        structuredContent: { id, status: "running", sessionPath },
-      };
+  const { pi } = session;
+  try {
+    pi.sendMessage(
+      { customType: DISPATCH_RESULT, content: content[0].text, display: true, details },
+      { deliverAs: "steer", triggerTurn: true },
+    );
+  } finally {
+    if (usage && run.lastAssistant && "appendUsage" in pi && typeof pi.appendUsage === "function") {
+      const { provider, model } = run.lastAssistant;
+      pi.appendUsage({ kind: "subagent", provider, model, usage, note: details.agent });
     }
-
-    const out = await settled;
-    const { text, resultPath } = await persistOutcome(out, sessionPath);
-    const hasUsage = run.usage.totalTokens > 0 || run.usage.cost.total > 0;
-    return {
-      content: [{ type: "text", text: wrapResult(text) }],
-      details: snapshot(run),
-      structuredContent: {
-        id, status: out.error ? "failed" : "completed", sessionPath,
-        ...(resultPath !== undefined ? { resultPath } : {}),
-        ...(out.output !== undefined ? { output: out.output } : {}),
-        ...(out.error !== undefined ? { error: out.error } : {}),
-      },
-      ...(hasUsage ? { usage: run.usage } : {}),
-      ...(out.error ? { isError: true } : {}),
-    };
   }
+}
 
-  pi.registerTool({
-    name: "dispatch",
-    label: "dispatch",
-    description: "Delegate a self-contained task to an isolated child agent.",
-    promptSnippet: "Delegate a task to an isolated child agent.",
-    promptGuidelines: PROMPT_GUIDELINES,
-    exposure: "direct",
-    parameters: Type.Object({
-      task: Type.String({ description: "3-6 word label for the task, shown in the UI and logs." }),
-      prompt: Type.String({ description: "Self-contained instructions for the child agent (fresh context, no parent history): include goal, facts, constraints, and expected output." }),
-      agent: Type.Optional(agentSchema),
-      background: Type.Optional(Type.Boolean({ description: "Run in the background in interactive TUI and deliver the result automatically when done. Default: false." })),
-    }),
-    outputSchema: Type.Object({
-      id: Type.String(),
-      status: StringEnum(["completed", "failed", "running"] as const),
-      output: Type.Optional(Type.String()),
-      error: Type.Optional(Type.String()),
-      sessionPath: Type.String(),
-      resultPath: Type.Optional(Type.String()),
-    }),
-    renderCall: renderDispatchCall,
-    renderResult: renderDispatchResult,
-    execute: (_toolCallId, params, signal, _onUpdate, ctx) => dispatch(params, signal, ctx),
-  });
+async function saveReport(sessionPath: string, output: string) {
+  const path = sessionPath.replace(/\.jsonl$/, ".result.txt");
+  try {
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, output, "utf8");
+    return path;
+  } catch {
+    // Still return the answer if we couldn't save a copy.
+    return undefined;
+  }
+}
 
+function parseTarget(input: string) {
+  const match = input.trim().match(/^(\S+)(?:\s+([\s\S]+))?$/);
+  return { target: match?.[1].toLowerCase() ?? "", rest: match?.[2]?.trim() ?? "" };
+}
+
+function usageHint(usage: string, runs: ReadonlyMap<string, Run>) {
+  const active = [...runs.values()].map(({ info }) => `${info.id} (${info.agent})`).join(", ");
+  return active ? `Usage: ${usage} (active: ${active})` : `Usage: ${usage}`;
+}
+
+function resolveTargets(target: string, runs: ReadonlyMap<string, Run>, usage: string): { error: string } | { targets: Run[] } {
+  if (!target) return { error: usageHint(usage, runs) };
+  if (!runs.size) return { error: "dispatch: no active runs" };
+  if (target === "*") return { targets: [...runs.values()] };
+  const run = runs.get(target);
+  return run ? { targets: [run] } : { error: `dispatch: no active run ${target}` };
+}
+
+function completeTarget(runs: ReadonlyMap<string, Run>, trail = "") {
+  return (prefix: string) => {
+    if (!runs.size || /\s/.test(prefix)) return null;
+    const query = prefix.toLowerCase();
+    const items = [
+      ...[...runs.values()].map(({ info }) => ({
+        value: `${info.id}${trail}`,
+        label: info.id,
+        description: `${info.agent} • ${info.task}`,
+      })),
+      { value: `*${trail}`, label: "*", description: runs.size === 1 ? "all active runs" : `all ${runs.size} active runs` },
+    ].filter(({ label }) => label.startsWith(query));
+    return items.length ? items : null;
+  };
+}
+
+export function registerControls(pi: ExtensionAPI, runs: ReadonlyMap<string, Run>) {
   pi.registerCommand("dispatch:steer", {
-    description: "Steer a running subagent (/dispatch:steer [id] <message>).",
-    handler: async (args: string, ctx) => {
-      const trimmed = args.trim();
-      if (!runs.size) return ctx.ui.notify("dispatch: no active runs to steer", "warning");
-      if (!trimmed) return ctx.ui.notify("Usage: /dispatch:steer [id] <message>", "warning");
+    description: "Steer an active run by id, or * for all (/dispatch:steer <id|*> <message>).",
+    getArgumentCompletions: completeTarget(runs, " "),
+    handler: async (args, { ui }) => {
+      const usage = "/dispatch:steer <id|*> <message>";
+      const { target, rest: message } = parseTarget(args);
+      if (!target || !message) return ui.notify(usageHint(usage, runs), "warning");
+      const resolved = resolveTargets(target, runs, usage);
+      if ("error" in resolved) return ui.notify(resolved.error, "warning");
 
-      const split = trimmed.search(/\s/);
-      const first = (split === -1 ? trimmed : trimmed.slice(0, split)).toLowerCase();
-      const rest = split === -1 ? "" : trimmed.slice(split).trim();
-
-      const matched = runs.get(first);
-      const target = matched ?? (runs.size === 1 ? [...runs.values()][0] : undefined);
-      const message = matched ? rest : trimmed;
-      if (!target) {
-        const list = [...runs.values()].map((r) => `${r.id} (${r.agent})`).join(", ");
-        return ctx.ui.notify(`dispatch: specify run id (${list})`, "warning");
+      const steered: string[] = [];
+      for (const run of resolved.targets) {
+        const error = await steer(run, message);
+        if (error) ui.notify(`dispatch: ${run.info.id}: ${error}`, "warning");
+        else steered.push(`${run.info.id} (${run.info.agent})`);
       }
-      if (!message) return ctx.ui.notify("Usage: /dispatch:steer [id] <message>", "warning");
-
-      const err = await target.steer(message);
-      ctx.ui.notify(err ? `dispatch: ${target.id}: ${err}` : `dispatch: steered ${target.id} (${target.agent})`, err ? "warning" : "info");
+      if (steered.length) ui.notify(`dispatch: steered ${steered.join(", ")}`, "info");
     },
   });
 
   pi.registerCommand("dispatch:cancel", {
-    description: "Cancel active dispatches (/dispatch:cancel [id]).",
-    handler: async (args: string, ctx) => {
-      const id = args.trim().toLowerCase();
-      const targets = id ? [runs.get(id)].filter((r): r is Run => Boolean(r)) : [...runs.values()];
-      for (const r of targets) r.abort(USER_CANCEL);
-      ctx.ui.notify(`dispatch: cancelled ${targets.length} run(s)`, id && !targets.length ? "warning" : "info");
+    description: "Cancel an active run by id, or * for all (/dispatch:cancel <id|*>).",
+    getArgumentCompletions: completeTarget(runs),
+    handler: async (args, { ui }) => {
+      const usage = "/dispatch:cancel <id|*>";
+      const { target, rest } = parseTarget(args);
+      if (rest) return ui.notify(usageHint(usage, runs), "warning");
+      const resolved = resolveTargets(target, runs, usage);
+      if ("error" in resolved) return ui.notify(resolved.error, "warning");
+      for (const run of resolved.targets) run.abort("Cancelled by the user via /dispatch:cancel.");
+      ui.notify(`dispatch: cancelled ${resolved.targets.map(({ info }) => info.id).join(", ")}`, "info");
     },
   });
 }

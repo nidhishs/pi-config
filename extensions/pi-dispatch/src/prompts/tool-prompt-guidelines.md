@@ -1,4 +1,0 @@
-- Invoke `dispatch` only in response to an explicit user request to use `dispatch`, delegate work, or run an agent; never invoke it proactively.
-- Available `dispatch` agents: {{agents}}. Use the agent the user names; otherwise choose the best fit. For a custom role, omit `agent` and define the role in `prompt`.
-- Set `background: true` for standalone or parallel independent tasks (`A`, `A | B`) in TUI so the user can keep working while they run.
-- Omit `background` (`false`) when the current turn needs the result before continuing, or inside `codemode` (`await tools.dispatch(...)`) for connected multi-step workflows (`A -> B`, `A + B -> C`, branching, or combining other tools with subagents).
