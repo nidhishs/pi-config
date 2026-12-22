@@ -1,6 +1,6 @@
 ---
 description: Performs tool-free, deep reasoning on difficult or high-stakes problems from complete evidence and returns a concrete recommendation.
-model: anthropic/claude-opus-5-5
+model: openai/gpt-6.3-astra
 tools: []
 thinking: max
 ---
