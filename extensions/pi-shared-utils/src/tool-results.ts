@@ -1,13 +1,4 @@
-import {
-  formatSize,
-  keyHint,
-  truncateHead,
-  truncateTail,
-  type Theme,
-} from "@earendil-works/pi-coding-agent";
-
-export const expandHint = (theme: Theme): string =>
-  `${theme.fg("muted", " (")}${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
+import { formatSize, truncateHead, truncateTail } from "@earendil-works/pi-coding-agent";
 
 export function formatToolResultText(
   value: unknown, kind: "success" | "error", fullOutputPath?: string,

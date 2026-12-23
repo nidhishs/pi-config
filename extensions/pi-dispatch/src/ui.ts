@@ -1,6 +1,6 @@
 import type { AgentToolResult, MessageRenderer, Theme } from "@earendil-works/pi-coding-agent";
 import { MouseRegion, Text, stripTerminalSequences, truncateToWidth, visibleWidth, type TUI } from "@earendil-works/pi-tui";
-import { expandHint } from "pi-shared-utils/tool-results";
+import { activityLabel, activityWidget, expandHint, formatElapsed } from "pi-shared-utils/ui";
 import type { Run } from "./runner.ts";
 
 type Details = Run["info"] & {
@@ -13,22 +13,14 @@ type Details = Run["info"] & {
 
 interface View {
   expanded: boolean;
-  keyHint?(key: "app.tools.expand", description: string): string;
+  keyText?(key: "app.tools.expand"): string;
 }
 
-const SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 const MAX_ROWS = 6;
 const MIN_ACTIVITY_WIDTH = 8;
 
 // The widget must never wrap a run onto a second terminal line.
 const oneLine = (s: string) => stripTerminalSequences(s).replace(/\s+/g, " ").trim();
-
-function formatElapsed(startMs: number, endMs?: number): string {
-  const s = Math.max(0, Math.round(((endMs ?? Date.now()) - startMs) / 1000));
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m${s % 60}s`;
-  return `${Math.floor(s / 3600)}h${Math.floor((s % 3600) / 60)}m`;
-}
 
 function formatUsage(usage: Run["usage"]): string {
   const count = (n: number) => n >= 1000 ? `${Math.round(n / 100) / 10}k` : String(n);
@@ -54,17 +46,12 @@ function childOutput(text: string) {
     .replaceAll("&quot;", '"').replaceAll("&apos;", "'").replaceAll("&amp;", "&");
 }
 
-function expandSuffix(view: View, theme: Theme) {
-  const hint = view.keyHint?.("app.tools.expand", "to expand");
-  return hint ? theme.fg("muted", ` (${hint})`) : expandHint(theme);
-}
-
 function summary(run: Details, report: string, view: View, theme: Theme) {
   const prefix = theme.fg("muted", "⎿  ");
   const id = theme.fg("accent", run.id);
   if (!run.finishedAt) {
     const line = prefix + id + theme.fg("muted", " • started in background");
-    return view.expanded ? line : line + expandSuffix(view, theme);
+    return view.expanded ? line : line + " " + expandHint(theme, view.keyText);
   }
 
   const elapsed = formatElapsed(run.startedAt, run.finishedAt);
@@ -78,8 +65,8 @@ function summary(run: Details, report: string, view: View, theme: Theme) {
 
   if (!report) return line;
   if (view.expanded) return `${line}\n\n${report}`;
-  const reason = failed ? theme.fg("error", " • " + truncateToWidth(oneLine(report.split("\n", 1)[0]), 72)) : "";
-  return line + reason + expandSuffix(view, theme);
+  const reason = failed ? theme.fg("error", " • " + oneLine(truncateToWidth(report.split("\n", 1)[0], 72, "…"))) : "";
+  return line + reason + " " + expandHint(theme, view.keyText);
 }
 
 export function renderDispatchCall(
@@ -96,7 +83,7 @@ export function renderDispatchResult(result: AgentToolResult<Details>, options: 
   const run = result.details;
   if (!run) return new Text(text, 0, 0);
   const report = run.report ?? run.error ?? childOutput(text);
-  return new Text(summary(run, report, { expanded: options.expanded, keyHint: context.keyHint }, theme), 0, 0);
+  return new Text(summary(run, report, { expanded: options.expanded, keyText: context.keyText }, theme), 0, 0);
 }
 
 export const renderDispatchCompletion: MessageRenderer<Details> = (message, options, theme) => {
@@ -116,18 +103,16 @@ export const renderDispatchCompletion: MessageRenderer<Details> = (message, opti
   });
 };
 
-function renderRows(runs: ReadonlyMap<string, Run>, theme: Theme, width: number, frame: number) {
+function renderRows(runs: ReadonlyMap<string, Run>, theme: Theme, width: number, spinner: string) {
   const all = [...runs.values()];
   const visible = all.length > MAX_ROWS ? all.slice(-(MAX_ROWS - 1)) : all;
-  const spin = theme.fg("accent", SPINNER[frame % SPINNER.length]);
   const sep = theme.fg("muted", " • ");
   const sepWidth = visibleWidth(sep);
   const rows = visible.map(({ info, activity, usage }) => {
-    const spinId = `${spin} ${theme.fg("accent", info.id)}`;
-    const elapsed = theme.fg("muted", formatElapsed(info.startedAt));
+    const label = activityLabel(theme, spinner, info.id, formatElapsed(info.startedAt));
     const agent = oneLine(info.agent);
     const task = theme.fg("text", oneLine(info.task));
-    const head = [spinId, elapsed, agent && theme.fg("muted", agent), task].filter(Boolean).join(sep);
+    const head = [label, agent && theme.fg("muted", agent), task].filter(Boolean).join(sep);
     if (visibleWidth(head) > width) return truncateToWidth(head, width, "…");
 
     // Priority: id/elapsed + agent + task > usage > activity (shrunk to remaining width).
@@ -148,16 +133,5 @@ function renderRows(runs: ReadonlyMap<string, Run>, theme: Theme, width: number,
 }
 
 export function dispatchWidget(runs: ReadonlyMap<string, Run>) {
-  return (tui: TUI, theme: Theme) => {
-    let frame = 0;
-    const timer = setInterval(() => {
-      frame++;
-      tui.requestRender();
-    }, 160).unref();
-    return {
-      render: (width: number) => renderRows(runs, theme, width, frame),
-      invalidate() {},
-      dispose: () => clearInterval(timer),
-    };
-  };
+  return (tui: TUI, theme: Theme) => activityWidget(tui, (width, spinner) => renderRows(runs, theme, width, spinner));
 }
