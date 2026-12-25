@@ -31,7 +31,7 @@ const tool = {
   parameters,
   outputSchema: Type.Object({
     id: Type.String(),
-    status: Type.Enum(["completed", "failed", "running"], { type: "string" }),
+    status: Type.Enum(["completed", "cancelled", "failed", "running"], { type: "string" }),
     output: Type.Optional(Type.String()),
     error: Type.Optional(Type.String()),
     sessionPath: Type.String(),
@@ -128,20 +128,19 @@ async function finish(run: Run, answer: { output?: string; error?: string }) {
   const { output, error } = answer;
   const { info, usage } = run;
   const { id, sessionPath } = info;
-  const status = error ? "failed" : "completed";
-  const displayStatus = error && run.signal.aborted ? "cancelled" : status;
+  const status = !error ? "completed" : run.signal.aborted ? "cancelled" : "failed";
   const finishedAt = Date.now();
   const resultPath = output && await saveReport(sessionPath, output);
   const report = [error, output && formatToolResultText(output, "success", resultPath)].filter(Boolean).join("\n\n");
-  const text = prompts.render("event-dispatch-result", { id, status: displayStatus, content: report });
+  const text = prompts.render("event-dispatch-result", { id, status, content: report });
   const structuredContent: Static<typeof tool.outputSchema> = { id, sessionPath, status, ...answer };
   if (resultPath) structuredContent.resultPath = resultPath;
 
   return {
     content: [{ type: "text" as const, text }],
-    details: { ...info, status: displayStatus, usage, finishedAt } as const,
+    details: { ...info, status, usage, finishedAt } as const,
     structuredContent,
-    isError: status === "failed",
+    isError: status !== "completed",
     usage: usage.totalTokens || usage.cost.total ? usage : undefined,
   };
 }
@@ -232,7 +231,7 @@ export function registerControls(pi: ExtensionAPI, runs: ReadonlyMap<string, Run
   });
 
   pi.registerCommand("dispatch:cancel", {
-    description: "Cancel an active run by id, or * for all (/dispatch:cancel <id|*>).",
+    description: "Cancel an active run and return progress so far (/dispatch:cancel <id|*>).",
     getArgumentCompletions: completeTarget(runs),
     handler: async (args, { ui }) => {
       const usage = "/dispatch:cancel <id|*>";

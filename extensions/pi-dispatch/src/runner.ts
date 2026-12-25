@@ -4,6 +4,7 @@ import {
   DefaultResourceLoader, getAgentDir, SessionManager,
   type AgentSession, type AgentSessionEvent, type InlineExtension,
 } from "@earendil-works/pi-coding-agent";
+import { formatMessage, type TranscriptMessage } from "pi-shared-utils/transcript";
 import type { AgentSpec } from "./agents.ts";
 
 // SDK sessions don't load the CLI's built-in extensions automatically.
@@ -12,6 +13,8 @@ const BUILTIN_EXTENSIONS: InlineExtension[] = [
   { name: "tool-search", factory: createToolSearchExtension(), replaceable: true, builtin: true },
   { name: "mcp", factory: createMcpExtension(), replaceable: true, builtin: true },
 ];
+
+const MAX_ENTRY_BYTES = 4000;
 
 export interface Run {
   info: { id: string; task: string; agent: string; sessionPath: string; startedAt: number };
@@ -45,13 +48,16 @@ export async function execute(run: Run, cwd: string, prompt: string, spec: Agent
   try {
     signal.throwIfAborted();
     signal.addEventListener("abort", abort, { once: true });
-    session.subscribe(event => observe(run, event));
+    session.subscribe(event => {
+      observe(run, event);
+      if (event.type === "agent_start" && signal.aborted) void session.abort();
+    });
     await session.prompt(prompt, { expandPromptTemplates: false });
   } finally {
     signal.removeEventListener("abort", abort);
     await closeSession(session);
   }
-  signal.throwIfAborted();
+  if (signal.aborted) return cancelled(signal, session.messages);
   return answer(run.lastAssistant);
 }
 
@@ -69,6 +75,14 @@ function answer(last?: AssistantMessage) {
   if (last.stopReason === "length") return { output, error: "Output limit reached. Response is incomplete." };
   if (!output) throw new Error("Agent returned no text.");
   return { output };
+}
+
+function cancelled(signal: AbortSignal, messages: readonly TranscriptMessage[]) {
+  const start = messages.findIndex(m => m.role !== "system");
+  const rest = start < 0 ? [] : messages.slice(messages[start].role === "user" ? start + 1 : start);
+  const output = rest.map(m => formatMessage(m, MAX_ENTRY_BYTES)).filter(Boolean).join("\n\n");
+  if (!output) signal.throwIfAborted();
+  return { output, error: typeof signal.reason === "string" ? signal.reason : "Cancelled." };
 }
 
 async function openSession(run: Run, cwd: string, spec: AgentSpec) {

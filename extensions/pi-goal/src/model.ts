@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { clampThinkingLevel, contentText, type ImageContent, type TextContent } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, contentText } from "@earendil-works/pi-ai";
 import {
-  estimateTokens, serializeConversation, truncateLine, truncateTail,
+  estimateTokens,
   type AgentBeforeSettleEvent, type ExtensionAPI, type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { createPromptLoader } from "pi-shared-utils/prompting";
+import { formatMessage } from "pi-shared-utils/transcript";
 
 const prompts = createPromptLoader(import.meta.url);
 const MAX_WAIT = Math.floor(2_147_483_647 / 1000); // Node overflows longer timers to 1 ms.
@@ -53,39 +54,17 @@ async function complete(pi: ExtensionAPI, ctx: ExtensionContext, content: string
   return contentText(res.content).trim();
 }
 
-const textOf = (content: string | readonly (TextContent | ImageContent)[]) =>
-  typeof content === "string" ? content
-    : content.map(b => (b.type === "text" ? b.text : "[image]")).filter(s => s.trim()).join("\n");
-
-function formatMessage(m: Messages[number], size: number) {
-  if (m.role === "assistant") return truncateLine(serializeConversation([m]), size).text;
-  if (m.role === "user") {
-    const body = textOf(m.content).trim();
-    return body ? `[User]: ${truncateLine(body, size).text}` : "";
-  }
-  if (m.role === "bashExecution" && !m.excludeFromContext) {
-    const status = m.cancelled ? " (cancelled)" : m.exitCode ? ` (exit ${m.exitCode})` : "";
-    const out = truncateTail(m.output || "(no output)", { maxBytes: size }).content;
-    return `[Bash \`${truncateLine(m.command, 200).text}\`${status}]: ${out}`;
-  }
-  if (m.role === "toolResult" || (m.role === "custom" && m.display)) {
-    // Pi's summary serializer drops log tails and treats extension messages as user input.
-    const label = m.role === "custom" ? `Extension ${m.customType}` : m.toolName + (m.isError ? " (error)" : "");
-    return `[${label}]: ${truncateTail(textOf(m.content), { maxBytes: size }).content}`;
-  }
-  return "";
-}
-
 function evidence(messages: Messages, goal: Goal, budget: number) {
   const recent = messages.filter(m => m.timestamp >= goal.startedAt);
-  const compaction = recent.find(m => m.role === "compactionSummary")?.summary.trim();
-  const summary = compaction ? `[Compaction summary]: ${truncateLine(compaction, Math.floor(budget / 4)).text}` : "";
+  const compaction = recent.find(m => m.role === "compactionSummary");
+  const summary = compaction ? formatMessage(compaction, Math.floor(budget / 4)) : "";
   const prior: string[] = [];
   const fresh: string[] = [];
   let remaining = budget - summary.length;
   let target = fresh;
   for (let i = recent.length - 1; i >= 0 && remaining > 0; i--) {
     const m = recent[i];
+    if (m.role === "compactionSummary") continue;
     if (m.role === "custom" && m.customType === "goal-turn") target = prior;
     const text = formatMessage(m, Math.min(remaining, Math.floor(budget / 2)));
     if (!text) continue;

@@ -6,6 +6,7 @@
   "exports": {
     "./prompting": "./src/prompting.ts",
     "./tool-results": "./src/tool-results.ts",
+    "./transcript": "./src/transcript.ts",
     "./ui": "./src/ui.ts"
   },
   "scripts": {

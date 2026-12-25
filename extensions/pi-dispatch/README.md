@@ -38,7 +38,7 @@ Active runs show in a widget above the editor (ID, elapsed time, agent, task, li
 | Command | Effect |
 | --- | --- |
 | `/dispatch:steer <id\|*> <message>` | Steer one active run (`d1`, `d2`, …) or `*` for all. |
-| `/dispatch:cancel <id\|*>` | Cancel one active run or `*` for all. |
+| `/dispatch:cancel <id\|*>` | Cancel one active run or `*` for all, returning the partial transcript so far. |
 
 Both commands tab-complete active run IDs and `*`.
 
