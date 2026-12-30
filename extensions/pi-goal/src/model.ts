@@ -19,8 +19,8 @@ export interface Goal {
 }
 
 export type Verdict =
-  | { status: "done" | "blocked"; summary: string }
-  | { status: "continue"; summary: string; waitSeconds?: number };
+  | { status: "done" | "continue" | "blocked"; summary: string }
+  | { status: "wait"; summary: string; waitSeconds: number };
 
 export function goalTurn(goal: Goal, messages: Messages) {
   const anchored = messages.some(m => m.role === "custom" && m.customType === "goal-turn" && m.details === goal.startedAt);
@@ -78,10 +78,14 @@ function parseVerdict(text: string): Verdict | undefined {
   try {
     const { status, summary, waitSeconds } = JSON.parse(text.replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, "$1"));
     const line = typeof summary === "string" ? summary.replace(/\s+/g, " ").trim() : "";
-    if (!line || (status !== "done" && status !== "blocked" && status !== "continue")) return;
-    if (waitSeconds === undefined) return { status, summary: line };
-    if (status !== "continue" || !Number.isInteger(waitSeconds) || waitSeconds < 1) return;
-    return { status, summary: line, waitSeconds: Math.min(waitSeconds, MAX_WAIT) };
+    if (!line) return;
+    if (status === "wait") {
+      if (typeof waitSeconds !== "number" || !Number.isFinite(waitSeconds) || waitSeconds <= 0) return;
+      return { status, summary: line, waitSeconds: Math.min(Math.max(1, Math.round(waitSeconds)), MAX_WAIT) };
+    }
+    if (status !== "done" && status !== "continue" && status !== "blocked") return;
+    if (waitSeconds !== undefined && waitSeconds !== null && waitSeconds !== 0) return;
+    return { status, summary: line };
   } catch {}
 }
 

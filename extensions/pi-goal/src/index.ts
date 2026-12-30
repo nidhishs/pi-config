@@ -4,7 +4,6 @@ import { evaluateGoal, goalTurn, type Goal, type Verdict } from "./model.ts";
 import { goalCard, goalStatus, goalWidget, renderGoal } from "./ui.ts";
 
 type Result = Verdict | { status: "error"; summary: string };
-const immediate = (result: Result) => result.status === "continue" && !result.waitSeconds;
 
 type State =
   | { state: "queued"; goal?: never; request: AbortController }
@@ -40,23 +39,11 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_shutdown", (_, ctx) => transition(ctx));
   pi.registerEntryRenderer("goal-card", renderGoal);
   pi.registerCommand("goal", {
-    description: "Show the active goal and latest progress.",
-    handler: async (_, ctx) => ctx.ui.notify(goalStatus(current)),
-  });
-  pi.registerCommand("goal:unset", {
-    description: "Stop and clear the active goal.",
-    async handler(_, ctx) {
-      if (!current) return ctx.ui.notify("goal • none");
-      if (current.state === "running") ctx.abort();
-      unset(ctx);
-    },
-  });
-  pi.registerCommand("goal:set", {
-    description: "Start or replace a goal (/goal:set <objective>).",
+    description: "Show status, or start/replace a goal (/goal [objective]).",
     async handler(args, ctx) {
       const objective = args.trim();
+      if (!objective) return ctx.ui.notify(goalStatus(current));
       if (ctx.mode !== "tui" || !ctx.model) return ctx.ui.notify("Select a model in the interactive TUI.", "warning");
-      if (!objective) return ctx.ui.notify("Usage: /goal:set <objective>", "warning");
       unset(ctx);
       offKey = ctx.ui.onTerminalInput(data => {
         if (!matchesKey(data, Key.escape)) return undefined;
@@ -81,6 +68,14 @@ export default function (pi: ExtensionAPI) {
       pi.sendMessage(start(ctx, goal, []), { triggerTurn: true });
     },
   });
+  pi.registerCommand("goal:unset", {
+    description: "Stop and clear the active goal.",
+    async handler(_, ctx) {
+      if (!current) return ctx.ui.notify("goal • none");
+      if (current.state === "running") ctx.abort();
+      unset(ctx);
+    },
+  });
 
   // Only input carries source; wait for delivery because extensions can handle it.
   pi.on("input", ({ source, streamingBehavior }, ctx) => {
@@ -92,10 +87,14 @@ export default function (pi: ExtensionAPI) {
       if (current?.state === "running" && current.request === request && ctx.hasPendingMessages()) request.abort();
     });
   });
-  pi.on("before_agent_start", ({ messageType }, ctx) => {
-    if (!interactive || messageType !== "user") return;
-    interactive = false;
-    if (current?.state === "waiting" || current?.state === "paused") return { message: start(ctx, current.goal) };
+  pi.on("before_agent_start", (event, ctx) => {
+    if (event.messageType === "user") {
+      if (!interactive) return;
+      interactive = false;
+      if (current?.state === "waiting" || current?.state === "paused") return { message: start(ctx, current.goal) };
+    } else if (event.message.display && current?.state === "waiting") {
+      return { message: start(ctx, current.goal) };
+    }
   });
 
   function start(ctx: ExtensionContext, goal: Goal, messages = ctx.sessionManager.buildSessionProjection().messages) {
@@ -118,7 +117,7 @@ export default function (pi: ExtensionAPI) {
     current.request = undefined;
     if (request.signal.aborted || ctx.hasPendingMessages()) return;
     current.proposal = result;
-    if (!immediate(result)) return;
+    if (result.status !== "continue") return;
     const turn = goalTurn({ ...goal, summary: result.summary }, messages);
     return { entries: [...event.entries, { type: "custom_message" as const, ...turn }], continue: true };
   }
@@ -128,7 +127,7 @@ export default function (pi: ExtensionAPI) {
     if (current?.state !== "running") return;
     const { proposal } = current;
     current.proposal = undefined;
-    if (!proposal || !immediate(proposal)) return;
+    if (proposal?.status !== "continue") return;
     let entry = sessionManager.getLeafEntry();
     while (entry && entry.type !== "message") {
       if (entry.type === "custom_message" && entry.customType === "goal-turn") {
@@ -141,12 +140,15 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_settled", ({ aborted }, ctx) => {
     if (current?.state !== "running") return;
     const { goal, proposal } = current;
-    const result: Result = !proposal || aborted || immediate(proposal) ? { status: "error", summary: "Interrupted" } : proposal;
+    const result: Result = !proposal || aborted || proposal.status === "continue" ? { status: "error", summary: "Interrupted" } : proposal;
     if (result.status !== "error") goal.summary = result.summary;
-    if (result.status === "continue" && result.waitSeconds) {
+    if (result.status === "wait") {
       const ms = result.waitSeconds * 1000;
       const timer = setTimeout(() => {
-        if (!ctx.isIdle() || ctx.hasPendingMessages()) return pause(ctx, goal);
+        if (!ctx.isIdle() || ctx.hasPendingMessages()) {
+          pi.appendEntry("goal-card", goalCard(goal, "paused", "Pi was busy at the scheduled check."));
+          return pause(ctx, goal);
+        }
         pi.sendMessage(start(ctx, goal), { triggerTurn: true });
       }, ms);
       return transition(ctx, { state: "waiting", goal, timer, wakeAt: Date.now() + ms });
